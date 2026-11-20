@@ -2,8 +2,10 @@
 //! folder; when cbx finder is the app in front, they read this instead: the
 //! folder and selection of the window in use, kept current in
 //! ~/Library/Application Support/Founder/selection.json as
-//! `{"pid": …, "folder": "/…", "selection": ["/…", …]}`. Written off the main
-//! thread, removed when the app quits.
+//! `{"pid": …, "frontmost": true, "folder": "/…", "selection": ["/…", …]}`
+//! (`frontmost`: cbx finder is the app in front). Written off the main
+//! thread, removed when the app quits. Raycast's extensions get it through
+//! `raycast_bridge`.
 //!
 //! Any other app or script can ask it directly, as it would ask Finder:
 //! `tell application id "com.conradbaulig.cbxfinder" to get selection` (or
@@ -23,6 +25,8 @@ thread_local! {
     static SENT: Cell<Option<(&'static str, u64)>> = const { Cell::new(None) };
     /// The same, for AppleScript to read on the main thread.
     static SHOWN: RefCell<(Option<PathBuf>, Vec<PathBuf>)> = const { RefCell::new((None, Vec::new())) };
+    /// cbx finder is the app in front.
+    static FRONT: Cell<bool> = const { Cell::new(true) };
 }
 
 pub(crate) fn file() -> PathBuf {
@@ -55,16 +59,61 @@ pub(crate) fn report(here: &'static str, rev: u64, picks: impl FnOnce() -> Vec<P
     } else {
         picks.first().and_then(|pick| pick.parent()).map(Path::to_path_buf)
     };
-    SHOWN.set((folder.clone(), picks.clone()));
+    SHOWN.set((folder, picks));
+    write();
+}
+
+/// Writes what the window in use shows, as last reported.
+fn write() {
     let text = |path: &Path| json_string(&path.to_string_lossy());
-    let json = format!(
-        "{{\"pid\": {}, \"folder\": {}, \"selection\": [{}]}}\n",
-        std::process::id(),
-        folder.as_deref().map_or("null".into(), text),
-        picks.iter().map(|pick| text(pick)).collect::<Vec<_>>().join(", "),
-    );
+    let json = SHOWN.with_borrow(|(folder, picks)| {
+        format!(
+            "{{\"pid\": {}, \"frontmost\": {}, \"folder\": {}, \"selection\": [{}]}}\n",
+            std::process::id(),
+            FRONT.get(),
+            folder.as_deref().map_or("null".into(), text),
+            picks.iter().map(|pick| text(pick)).collect::<Vec<_>>().join(", "),
+        )
+    });
     if let Ok(send) = writer().lock() {
         send.send(json).ok();
+    }
+}
+
+/// Keeps `frontmost` true exactly while cbx finder is the app in front: a
+/// reader then knows whose selection the user means without asking around.
+pub(crate) fn follow_front() {
+    use block2::StackBlock;
+    use objc2_app_kit::{
+        NSApplication, NSApplicationDidBecomeActiveNotification,
+        NSApplicationDidResignActiveNotification,
+    };
+    use objc2_foundation::{MainThreadMarker, NSNotification, NSNotificationCenter};
+    use std::ptr::NonNull;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    FRONT.set(NSApplication::sharedApplication(mtm).isActive());
+    for (name, front) in [
+        (unsafe { NSApplicationDidBecomeActiveNotification }, true),
+        (unsafe { NSApplicationDidResignActiveNotification }, false),
+    ] {
+        let block = StackBlock::new(move |_: NonNull<NSNotification>| {
+            if FRONT.replace(front) != front && SENT.get().is_some() {
+                write();
+            }
+        })
+        .copy();
+        let observer = unsafe {
+            NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+                Some(name),
+                None,
+                None,
+                &block,
+            )
+        };
+        std::mem::forget(observer);
     }
 }
 

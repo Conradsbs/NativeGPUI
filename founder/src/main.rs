@@ -40,6 +40,7 @@ mod preview;
 mod progress_window;
 mod quick_actions;
 mod quicklook;
+mod raycast_bridge;
 mod read;
 mod remote;
 mod search;
@@ -163,6 +164,8 @@ fn main() {
         .detach();
         keep::follow_quit(cx);
         shared_selection::answer_scripts();
+        shared_selection::follow_front();
+        raycast_bridge::keep_installed();
         reread_once_indexed(cx);
         thumbs::follow_thumbnails(cx);
         pictures::follow_pictures(cx);
@@ -235,6 +238,7 @@ fn finder_window(
                 // The app-wide Edit menu names the undo of whichever window is in front.
                 cx.observe_window_activation(window, |this: &mut FinderDemo, window, cx| {
                     if window.is_window_active() {
+                        crate::raycast_bridge::keep_installed();
                         crate::latency::begin_switch();
                         this.reread_unwatched(cx);
                         cx.notify();
