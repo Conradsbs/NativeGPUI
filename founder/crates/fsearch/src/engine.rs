@@ -82,6 +82,8 @@ struct Shared {
     since: AtomicU64,
     replaying: AtomicBool,
     content_seen: Mutex<Option<std::time::SystemTime>>,
+    /// Folders too slow to re-list at every change (see `rest`).
+    rests: Mutex<crate::rest::Rests>,
 }
 
 fn try_lock(f: &std::fs::File) -> bool {
@@ -195,6 +197,7 @@ impl Engine {
             content_rx: Mutex::new(Some(crx)),
             content_pending: AtomicUsize::new(0),
             owner: AtomicBool::new(owner),
+            rests: Mutex::default(),
             lock,
             stream: Mutex::new(None),
             streams: Default::default(),
@@ -365,16 +368,25 @@ impl Engine {
             s.spawn(|| {
                 no_materialize();
                 for dir in dirs.iter().map(|d| d.as_os_str().as_bytes()) {
-                    let f = {
-                        let g = self.s.live.read().unwrap();
-                        match g.as_ref() {
-                            Some(live) if live.lists(dir) => live.fetch(dir, false),
-                            _ => continue,
-                        }
-                    };
-                    if let Some(live) = self.s.live.write().unwrap().as_mut() {
-                        live.apply(f);
+                    // A slow folder that is resting is the applier's to
+                    // list when its rest ends: asked for here at every
+                    // change, a busy cache of 150,000 files kept one thread
+                    // per change listing it, and the caller's waiting.
+                    let key = crate::live::normalize(dir);
+                    if !self.s.rests.lock().unwrap().begin(&key, Instant::now()) {
+                        continue;
                     }
+                    let began = Instant::now();
+                    let fetched = {
+                        let g = self.s.live.read().unwrap();
+                        g.as_ref().filter(|live| live.lists(dir)).map(|live| live.fetch(dir, false))
+                    };
+                    if let Some(f) = fetched {
+                        if let Some(live) = self.s.live.write().unwrap().as_mut() {
+                            live.apply(f);
+                        }
+                    }
+                    self.s.rests.lock().unwrap().timed(&key, began.elapsed(), Instant::now());
                 }
             });
         });
@@ -729,8 +741,14 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
     // (replay from, last drop)
     let mut gap: Option<(u64, Instant)> = None;
     let mut replays = 0;
+    // The newest event id kept back because a resting folder (see `rest`)
+    // still owes a change.
+    let mut withheld = 0;
     loop {
-        let wait = if gap.is_some() { Duration::from_millis(250) } else { Duration::from_secs(60) };
+        let mut wait = if gap.is_some() { Duration::from_millis(250) } else { Duration::from_secs(60) };
+        if let Some(due) = shared.rests.lock().unwrap().next_due() {
+            wait = wait.min(due.saturating_duration_since(Instant::now()));
+        }
         let mut events = match rx.recv_timeout(wait) {
             Ok(b) => b,
             Err(RecvTimeoutError::Timeout) => Vec::new(),
@@ -739,10 +757,12 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
         events.extend(rx.try_iter().flatten());
         let owner_wrote = events.iter().any(|e| e.path.starts_with(ours));
         let (mut rebuild, mut root_flags, had_events) = (false, 0, !events.is_empty());
-        if had_events {
-            let mut dirs: HashMap<Vec<u8>, bool> = HashMap::new();
+        let due = shared.rests.lock().unwrap().due(Instant::now());
+        if had_events || !due.is_empty() {
+            let mut dirs: HashMap<Vec<u8>, bool> = due.into_iter().collect();
             let mut max_id = 0;
             let mut last_good = shared.live.read().unwrap().as_ref().map_or(0, |l| l.event_id);
+            let applied_before = last_good;
             let current = shared.streams.load(Ordering::Relaxed);
             for e in events {
                 if e.path == b"/" && e.flags & MUST_SCAN_SUBDIRS != 0 {
@@ -768,25 +788,53 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
                     }
                     continue;
                 }
-                *dirs.entry(crate::live::normalize(&e.path)).or_default() |= e.flags & MUST_SCAN_SUBDIRS != 0;
+                let path = crate::live::normalize(&e.path);
+                let recursive = e.flags & MUST_SCAN_SUBDIRS != 0;
+                if !shared.rests.lock().unwrap().holds(&path, recursive, e.id) {
+                    *dirs.entry(path).or_default() |= recursive;
+                }
             }
             let mut trees = Vec::new();
-            let fetched: Vec<_> = {
-                let g = shared.live.read().unwrap();
-                let live = g.as_ref().unwrap();
-                dirs.iter().map(|(p, recursive)| live.fetch(p, *recursive)).collect()
-            };
+            // One folder at a time, the write lock held for its apply alone:
+            // whatever reads the index gets in between two folders.
+            for (path, recursive) in &dirs {
+                let began = Instant::now();
+                // Being listed for a refresh right now: owed, like a change
+                // to a resting folder, from the first event of this round
+                // (which one was its own is not kept).
+                if !shared.rests.lock().unwrap().begin(path, began) {
+                    shared.rests.lock().unwrap().holds(path, *recursive, applied_before + 1);
+                    continue;
+                }
+                let fetched = shared.live.read().unwrap().as_ref().unwrap().fetch(path, *recursive);
+                if let Applied::Rebuild = shared.live.write().unwrap().as_mut().unwrap().apply(fetched) {
+                    rebuild = true;
+                }
+                shared.rests.lock().unwrap().timed(path, began.elapsed(), Instant::now());
+            }
             {
                 let mut g = shared.live.write().unwrap();
                 let live = g.as_mut().unwrap();
-                for f in fetched {
-                    if let Applied::Rebuild = live.apply(f) {
-                        rebuild = true;
+                // Applied means up to the first event a resting folder still
+                // owes, no further: a restart replays from there, and a
+                // reader asking what changed since is told of that folder.
+                let reach = max_id.max(withheld);
+                let applied = match shared.rests.lock().unwrap().owed_from() {
+                    Some(first) => {
+                        withheld = reach;
+                        reach.min(first.saturating_sub(1))
                     }
-                }
+                    None => {
+                        withheld = 0;
+                        reach
+                    }
+                };
                 live.event_id = match gap {
-                    Some((from, _)) => live.event_id.min(from),
-                    None => live.event_id.max(max_id),
+                    Some((from, _)) => {
+                        withheld = 0;
+                        live.event_id.min(from)
+                    }
+                    None => live.event_id.max(applied),
                 };
                 trees.append(&mut live.trees);
             }

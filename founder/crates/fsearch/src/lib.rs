@@ -6,6 +6,7 @@ mod fsevents;
 pub mod index;
 pub mod live;
 pub mod query;
+mod rest;
 pub mod walk;
 
 pub use content::{FileMatches, Grep, GrepResult};

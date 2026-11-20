@@ -58,6 +58,12 @@ pub(crate) fn note(what: &str, ms: f64) {
     write(&format!("{} {what:<10} {ms:.0} ms\n", stamp()));
 }
 
+/// A folder's first rows took `ms` to come, `index` of it spent waiting for
+/// the search index's answers.
+pub(crate) fn open(ms: f64, index: f64, rows: usize) {
+    write(&format!("{} open       {ms:.0} ms (index {index:.0} ms), rows {rows}\n", stamp()));
+}
+
 /// A frame of the opened view is being drawn, showing `rows` rows.
 pub(crate) fn drawn(window: &gpui::Window, rows: usize) {
     let Some(mut pending) = PENDING.take() else {

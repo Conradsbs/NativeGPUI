@@ -26,6 +26,8 @@ const STATS_NOW: usize = 256;
 const REREAD: usize = 256;
 /// Below this, the disk lists a folder before fseventsd can vouch for the index.
 const BIG: usize = 20_000;
+/// A folder's first rows coming later than this is worth a line in the log.
+const SLOW_OPEN: Duration = Duration::from_millis(100);
 
 pub(crate) enum Trouble {
     Renamed(&'static str),
@@ -724,6 +726,7 @@ impl FinderDemo {
             Default::default()
         };
         let executor = cx.background_executor().clone();
+        let (asked, waited) = (Instant::now(), fsearch::waited());
         let listed = cx.background_executor().spawn(async move {
             let crumbs = icons::begin(arts, CRUMB_ART);
             let listed = list(id, (order, sizes), (first, plain), screen, executor);
@@ -733,6 +736,14 @@ impl FinderDemo {
         cx.spawn(async move |this, cx| {
             let rest = match listed.await {
                 Ok(Listed { first, rest }) => {
+                    // A read the user waited on, slow enough to see: logged
+                    // with how much of it the search index kept it waiting.
+                    let took = asked.elapsed();
+                    if headed && took >= SLOW_OPEN {
+                        let index = fsearch::waited().saturating_sub(waited);
+                        let rows = first.as_ref().map_or(0, |(rows, _)| rows.len());
+                        crate::latency::open(took.as_secs_f64() * 1000., index.as_secs_f64() * 1000., rows);
+                    }
                     if let Some((rows, lines)) = first {
                         let alive = this.update(cx, |this, cx| {
                             this.deliver(id, Some(rows), Some(lines), false, order, cx)

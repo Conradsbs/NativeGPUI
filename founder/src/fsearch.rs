@@ -3,7 +3,8 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ::fsearch::{Engine, Found, Grep, Options, Query, Totals, walk};
 use finder_fs::entry::{Entry, EntryKind};
@@ -69,12 +70,38 @@ pub(crate) fn loading() -> bool {
 /// index while it is being written (a split or tab opening asked for a
 /// folder's artwork and stalled up to a second): no answer then.
 pub(crate) fn totals(path: &Path) -> Option<Totals> {
+    if elsewhere(path) {
+        return None;
+    }
     let engine = engine()?;
     if on_main_thread() {
         engine.try_totals(path)
     } else {
-        engine.totals(path)
+        waiting(|| engine.totals(path))
     }
+}
+
+/// Time spent in the index's answers since launch, all threads together:
+/// while the index is being written they wait, and a folder read that took
+/// long says how much of that was this (`latency::open`).
+static WAITED_NS: AtomicU64 = AtomicU64::new(0);
+
+fn waiting<T>(ask: impl FnOnce() -> T) -> T {
+    let asked = Instant::now();
+    let answer = ask();
+    WAITED_NS.fetch_add(asked.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    answer
+}
+
+pub(crate) fn waited() -> Duration {
+    Duration::from_nanos(WAITED_NS.load(Ordering::Relaxed))
+}
+
+/// On another volume: the index holds only the startup disk, so there is
+/// nothing to ask it, and asking still waits whenever it is being written.
+/// Opening a folder on an external drive stalled on exactly that.
+fn elsewhere(path: &Path) -> bool {
+    path.starts_with("/Volumes")
 }
 
 fn on_main_thread() -> bool {
@@ -86,7 +113,7 @@ pub(crate) fn hardlinks(path: &Path) -> Vec<PathBuf> {
 }
 
 pub(crate) fn facts(path: &Path) -> Facts {
-    if engine().is_none() {
+    if elsewhere(path) || engine().is_none() {
         return (None, None);
     }
     if let Some(held) = totals(path) {
@@ -102,15 +129,17 @@ pub(crate) fn visible(path: &Path) -> Option<usize> {
 }
 
 pub(crate) fn folders_in(dir: &Path) -> HashMap<String, Facts> {
+    if elsewhere(dir) {
+        return HashMap::new();
+    }
     let Some(engine) = engine() else {
         return HashMap::new();
     };
-    let found = engine
-        .folder_totals(dir)
+    let found = waiting(|| engine.folder_totals(dir))
         .map(|found| (found, true))
         .or_else(|| {
             let real = std::fs::canonicalize(dir).ok()?;
-            Some((engine.folder_totals(&real)?, false))
+            Some((waiting(|| engine.folder_totals(&real))?, false))
         });
     let Some((found, exact)) = found else {
         return HashMap::new();
@@ -126,15 +155,26 @@ pub(crate) fn folders_in(dir: &Path) -> HashMap<String, Facts> {
 }
 
 pub(crate) fn modified(dir: &Path) -> Option<SystemTime> {
-    Some(time_of(engine()?.entry(dir)?.mtime))
+    if elsewhere(dir) {
+        return None;
+    }
+    let engine = engine()?;
+    Some(time_of(waiting(|| engine.entry(dir))?.mtime))
 }
 
 pub(crate) fn children(dir: &Path) -> Option<Vec<Entry>> {
-    let held = engine()?.children(dir)?;
+    if elsewhere(dir) {
+        return None;
+    }
+    let engine = engine()?;
+    let held = waiting(|| engine.children(dir))?;
     Some(held.into_iter().map(entry_of).collect())
 }
 
 pub(crate) fn current_children(dir: &Path) -> Option<Vec<Entry>> {
+    if elsewhere(dir) {
+        return None;
+    }
     let engine = engine()?;
     let real = std::fs::canonicalize(dir).ok()?;
     let applied = engine.status().event_id;
@@ -181,8 +221,12 @@ fn time_of(seconds: u32) -> SystemTime {
 }
 
 pub(crate) fn note_changed(dirs: &[PathBuf]) {
+    let ours: Vec<PathBuf> = dirs.iter().filter(|dir| !elsewhere(dir)).cloned().collect();
+    if ours.is_empty() {
+        return;
+    }
     if let Some(engine) = engine() {
-        engine.refresh(dirs);
+        engine.refresh(&ours);
     }
 }
 
