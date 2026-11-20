@@ -270,6 +270,9 @@ impl Render for FinderDemo {
                 .font_family(family)
                 .text_size(tokens::system_font_size())
                 .on_modifiers_changed(cx.listener(|_, _, _, cx| cx.notify()))
+                .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, window, _| {
+                    this.peek_sidebar(event.position, window);
+                }))
                 .flex()
                 .flex_col()
                 .pr(metrics.right)

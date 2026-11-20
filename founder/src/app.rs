@@ -470,6 +470,38 @@ impl FinderDemo {
         cx.notify();
     }
 
+    /// Whether this window's sidebar is open: collapsed or only peeking is not.
+    pub(crate) fn sidebar_open(&self, cx: &App) -> bool {
+        let sidebar_of = |demo: &FinderDemo| {
+            demo.sidebar.as_ref().map(|sidebar| !sidebar.is_collapsed())
+        };
+        match self.above.as_ref().and_then(WeakEntity::upgrade).filter(|_| self.in_pane) {
+            Some(host) => sidebar_of(host.read(cx)),
+            None => sidebar_of(self),
+        }
+        .unwrap_or(false)
+    }
+
+    /// Arc-style: with the sidebar collapsed, the pointer touching the
+    /// window's leading edge shows it over the content, until the pointer
+    /// moves on past it.
+    pub(crate) fn peek_sidebar(&self, at: gpui::Point<Pixels>, window: &Window) {
+        /// How close to the edge the pointer must come.
+        const EDGE: f32 = 6.;
+        /// How far past the card it may wander before the card goes.
+        const LEAVE: f32 = 24.;
+        let Some(sidebar) = &self.sidebar else {
+            return;
+        };
+        if sidebar.is_peeking() {
+            if at.x > sidebar.peek_edge() + gpui::px(LEAVE) {
+                sidebar.peek(false);
+            }
+        } else if at.x <= gpui::px(EDGE) && window.is_window_active() && sidebar.is_collapsed() {
+            sidebar.peek(true);
+        }
+    }
+
     /// Runs `run` on the pane that owns the window's sidebar and bars: this
     /// one, or for a split's right pane the window's own.
     pub(crate) fn on_window_pane(

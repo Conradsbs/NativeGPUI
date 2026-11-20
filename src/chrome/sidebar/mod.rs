@@ -2,6 +2,7 @@ mod cell;
 mod diff;
 mod dragdrop;
 mod model;
+mod peek;
 mod source;
 
 use std::cell::{Cell, RefCell};
@@ -403,6 +404,7 @@ struct Views {
     backdrop: Option<Retained<NSVisualEffectView>>,
     sidebar_resized: Rc<Cell<Option<f64>>>,
     sidebar_moving: Rc<Cell<bool>>,
+    peek: peek::Peek,
 }
 
 struct Inspector {
@@ -701,7 +703,42 @@ impl NativeSidebar {
     }
 
     pub fn toggle(&self) {
+        // Toggled while peeking, the sidebar stays: it opens in place.
+        self.end_peek(false);
         unsafe { self.0.views.split.toggleSidebar(None) };
+    }
+
+    /// Shows the collapsed sidebar for a moment over the content (its
+    /// rows in a floating card that slides in from the leading edge), or
+    /// slides it away again. Nothing happens while the sidebar is open.
+    pub fn peek(&self, show: bool) {
+        if !show {
+            self.end_peek(true);
+            return;
+        }
+        if !self.is_collapsed() {
+            return;
+        }
+        let views = &self.0.views;
+        // A collapsed sidebar keeps the width it had open.
+        let width = views.scroll.frame().size.width;
+        let width = if width >= 120. { width } else { 240. };
+        views.peek.show(&views.scroll, &self.0.shared.outline, width);
+    }
+
+    fn end_peek(&self, animated: bool) {
+        let views = &self.0.views;
+        let home: Retained<NSScrollView> = Retained::into_super(views.scroll.clone());
+        views.peek.hide(&home, &self.0.shared.outline, animated);
+    }
+
+    pub fn is_peeking(&self) -> bool {
+        self.0.views.peek.is_shown()
+    }
+
+    /// Where the peeking card ends, in points from the window's leading edge.
+    pub fn peek_edge(&self) -> Pixels {
+        px(self.0.views.peek.right() as f32)
     }
 
     pub fn set_collapsed(&self, collapsed: bool) {
@@ -1723,6 +1760,7 @@ fn build(window: &mut Window, cx: &mut App, options: SidebarOptions) -> NativeSi
             backdrop,
             sidebar_resized,
             sidebar_moving,
+            peek: peek::Peek::new(mtm),
         },
         shared,
         pane_shared,

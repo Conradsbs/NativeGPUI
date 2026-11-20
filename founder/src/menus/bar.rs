@@ -200,6 +200,8 @@ struct Mirror {
     /// The tabs of the pane in use, and whether its tab bar shows with one tab.
     tabs: usize,
     tab_bar: bool,
+    /// The window's sidebar is open (not collapsed, not just peeking).
+    sidebar: bool,
     /// Other browser windows whose tabs Merge All Windows would take.
     others: bool,
 }
@@ -247,6 +249,7 @@ thread_local! {
             split: false,
             tabs: 1,
             tab_bar: false,
+            sidebar: true,
             others: false,
         })
     };
@@ -356,6 +359,7 @@ pub(crate) fn remember(demo: &FinderDemo, cx: &App) {
         options: crate::options::shown(cx),
         split: demo.in_pane || demo.peer.is_some(),
         tabs: demo.pane_tabs.len().max(1),
+        sidebar: demo.sidebar_open(cx),
         tab_bar: crate::prefs::tab_bar_always(),
         others: crate::navigate::browser_windows(cx).len() > 1,
     });
@@ -581,6 +585,7 @@ fn titled(action: &dyn Action) -> Option<SharedString> {
                 many => format!("Slideshow {many} Items"),
             },
             _ if action.partial_eq(&TogglePreview) => flip(mirror.preview, "Preview"),
+            _ if action.partial_eq(&ToggleSidebar) => flip(mirror.sidebar, "Sidebar"),
             _ if action.partial_eq(&TogglePathBar) => flip(mirror.path_bar, "Path Bar"),
             _ if action.partial_eq(&TogglePathnameBar) => {
                 flip(mirror.pathname_bar, "Pathname Bar")
@@ -689,6 +694,9 @@ pub(crate) fn install(cx: &mut App) {
         KeyBinding::new("cmd-alt-p", TogglePathBar, list),
         KeyBinding::new("cmd-/", ToggleStatusBar, list),
         KeyBinding::new("cmd-n", NewWindow, list),
+        // ⌘B shows and hides the sidebar; Finder's own ⌃⌘S still does too.
+        KeyBinding::new("cmd-b", ToggleSidebar, list),
+        KeyBinding::new("cmd-ctrl-s", ToggleSidebar, list),
     ]);
     // ⌘W outside a Finder window's list: from a Finder window's preview
     // panel (a window of its own) it closes that window's tab; from any
@@ -886,7 +894,7 @@ fn view_rows() -> Vec<MenuCommand> {
         MenuCommand::new("Show Tab Bar", ToggleTabBar).key("cmd-shift-t"),
         MenuCommand::separator(),
         MenuCommand::new("Split View", ToggleSplit).key("cmd-alt-v"),
-        MenuCommand::appkit("Show Sidebar", c"toggleSidebar:").key("cmd-ctrl-s"),
+        MenuCommand::new("Show Sidebar", ToggleSidebar).key("cmd-b"),
         MenuCommand::new("Show Preview", TogglePreview).key("cmd-shift-p"),
         MenuCommand::separator(),
         MenuCommand::appkit("Show Toolbar", c"toggleToolbarShown:").key("cmd-alt-t"),
