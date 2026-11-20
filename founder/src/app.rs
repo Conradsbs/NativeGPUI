@@ -207,6 +207,8 @@ pub(crate) struct FinderDemo {
     pub(crate) pane_tabs: Vec<crate::chrome::pane_tabs::PaneTab>,
     pub(crate) pane_tab: usize,
     pub(crate) tab_hover: Option<usize>,
+    /// A dragged tab is over this pane's list, where it can drop.
+    pub(crate) tab_drop_hover: bool,
 }
 
 impl FinderDemo {
@@ -392,6 +394,7 @@ impl FinderDemo {
             pane_tabs: Vec::new(),
             pane_tab: 0,
             tab_hover: None,
+            tab_drop_hover: false,
         };
         this.set_order(this.view_sort(this.view));
         this.load_columns();
@@ -459,11 +462,53 @@ impl FinderDemo {
                 pane
             }));
             // Opened from the menu or its shortcut the split is there at once;
-            // only a dropped tab slides in (`attach_split` animates it).
+            // only a dropped tab slides in (`open_split_with` animates it).
             self.peer_frac = 0.5;
             self.split_anim = None;
             self.icons.refit();
         }
+        cx.notify();
+    }
+
+    /// Runs `run` on the pane that owns the window's sidebar and bars: this
+    /// one, or for a split's right pane the window's own.
+    pub(crate) fn on_window_pane(
+        &mut self,
+        cx: &mut Context<Self>,
+        run: impl FnOnce(&mut Self, &mut Context<Self>),
+    ) {
+        match self.above.as_ref().and_then(WeakEntity::upgrade).filter(|_| self.in_pane) {
+            Some(host) => host.update(cx, run),
+            None => run(self, cx),
+        }
+    }
+
+    /// Opens the split with `tab` as its right side's only tab, sliding in:
+    /// a tab dragged off this window's strip onto its list.
+    pub(crate) fn open_split_with(
+        &mut self,
+        tab: crate::chrome::pane_tabs::PaneTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.in_pane || self.peer.is_some() {
+            return;
+        }
+        crate::latency::begin("drop split");
+        let start = tab.shown;
+        let host = cx.entity().downgrade();
+        let seed = self.listing_of(start);
+        let peer = cx.new(|cx| {
+            let mut pane = FinderDemo::new_seeded(start, seed, cx);
+            pane.in_pane = true;
+            pane.icons.refit();
+            pane.list_span = f32::NAN;
+            pane.above = Some(host);
+            pane
+        });
+        peer.update(cx, |pane, cx| pane.take_tabs(vec![tab], 0, window, cx));
+        self.peer = Some(peer);
+        self.open_split_from(0.);
         cx.notify();
     }
 
@@ -481,11 +526,6 @@ impl FinderDemo {
         let mut seed = Folders::default();
         seed.seed(id, &self.folders);
         seed.has(id).then_some(seed)
-    }
-
-    /// Starts showing `id`'s listing from `from` now, the read refreshing it.
-    pub(crate) fn seed_from(&mut self, id: &'static str, from: &Folders) {
-        self.folders.seed(id, from);
     }
 
     /// Opens the split by sliding the divider from `from` (the right pane's

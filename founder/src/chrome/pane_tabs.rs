@@ -1,8 +1,17 @@
-//! Each side of a split window keeps its own tabs: a slim strip above its
-//! list, one tab per folder, each with a close button. Closing a side's last
-//! tab closes that side.
+//! A window's tabs: each pane keeps its own, drawn in the window as a strip
+//! above its list, one tab per folder, each with a close button. A window
+//! alone shows its strip once it holds two tabs; split, each side shows its
+//! own. Closing a side's last tab closes that side, the window's last one the
+//! window. They are drawn here rather than as AppKit window tabs because a
+//! window tab is a whole window that AppKit orders in and out: 40-80 ms per
+//! switch on macOS 27 and stalls of a second, against a few ms for these.
+//! Dragging a tab onto the list splits the window with it; dragging it to the
+//! other side moves it there.
 
-use gpui::{AnyElement, Context, FontWeight, MouseButton, SharedString, Window, div, prelude::*, px};
+use gpui::{
+    AnyElement, Context, DragMoveEvent, FontWeight, MouseButton, Render, SharedString, WeakEntity,
+    Window, div, prelude::*, px,
+};
 use native_gpui::tokens::{SystemColor, system_color};
 use native_gpui::materials::{GlassSubvariant, glass};
 use native_gpui::{LabelAlign, native_label, native_rule, native_symbol};
@@ -36,15 +45,43 @@ pub(crate) struct PaneTab {
 }
 
 impl PaneTab {
-    fn fresh(shown: &'static str) -> Self {
+    pub(crate) fn fresh(shown: &'static str) -> Self {
         Self { shown, history: vec![shown], at: 0 }
+    }
+}
+
+/// A tab being dragged out of its strip.
+#[derive(Clone)]
+pub(crate) struct PaneTabDrag {
+    from: WeakEntity<FinderDemo>,
+    index: usize,
+    title: SharedString,
+}
+
+/// What follows the pointer while a tab is dragged.
+struct TabGhost(SharedString);
+
+impl Render for TabGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(14.))
+            .h(px(TRACK_H - 2. * PILL_INSET))
+            .flex()
+            .items_center()
+            .rounded(px((TRACK_H - 2. * PILL_INSET) / 2.))
+            .bg(system_color(SystemColor::WindowBackground).opacity(0.92))
+            .border_1()
+            .border_color(system_color(SystemColor::Separator))
+            .text_size(px(TITLE_PT))
+            .text_color(system_color(SystemColor::Label))
+            .child(self.0.clone())
     }
 }
 
 impl FinderDemo {
     /// A pane shows its strip while split, or alone once it holds several tabs.
     pub(crate) fn tab_strip_shown(&self) -> bool {
-        self.in_pane || self.peer.is_some() || self.pane_tabs.len() > 1
+        self.in_pane || self.peer.is_some() || self.pane_tabs.len() > 1 || crate::prefs::tab_bar_always()
     }
 
     /// This pane is one side of a split window.
@@ -98,9 +135,10 @@ impl FinderDemo {
         if index >= self.pane_tabs.len() || index == self.pane_tab {
             return;
         }
-        crate::latency::begin("side tab");
+        crate::latency::begin(if self.split_shown() { "side tab" } else { "tab switch" });
         self.sync_pane_tabs();
         self.pane_tab = index;
+        self.tab_hover = None;
         self.restore_pane_tab(window, cx);
         cx.notify();
     }
@@ -133,6 +171,7 @@ impl FinderDemo {
         self.pane_tabs.insert(self.pane_tab, PaneTab::fresh(here));
         self.history = vec![here];
         self.at = 0;
+        self.tab_hover = None;
         cx.notify();
     }
 
@@ -145,10 +184,211 @@ impl FinderDemo {
     ) {
         self.sync_pane_tabs();
         self.pane_tab += 1;
-        self.pane_tabs.insert(self.pane_tab, PaneTab::fresh(self.here()));
-        self.sidebar_picked(&Some(shown), window, cx);
-        self.sync_pane_tabs();
+        let id = crate::data::intern(&shown);
+        self.pane_tabs.insert(self.pane_tab, PaneTab::fresh(id));
+        // A new tab starts with no history of its own, as Finder's do.
+        if id.starts_with('/') || crate::locations::is_location(id) || crate::remote::is_remote(id) {
+            self.go_fresh(id, window, cx);
+        } else {
+            self.sidebar_picked(&Some(shown), window, cx);
+        }
+        self.tab_hover = None;
         cx.notify();
+    }
+
+    /// ⌘W: the tab in use, or the window once it holds the last one.
+    pub(crate) fn close_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pane_tabs.len() > 1 || self.split_shown() {
+            self.close_pane_tab(self.pane_tab, window, cx);
+        } else {
+            window.remove_window();
+        }
+    }
+
+    /// ⌃Tab and ⌃⇧Tab: the next or previous tab, wrapping around.
+    pub(crate) fn step_pane_tab(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.pane_tabs.len() as isize;
+        if count < 2 {
+            return;
+        }
+        let next = (self.pane_tab as isize + step).rem_euclid(count) as usize;
+        self.pick_pane_tab(next, window, cx);
+    }
+
+    /// The tab at `index` as it stands, the active one with its live history.
+    fn tab_now(&self, index: usize) -> Option<PaneTab> {
+        if index == self.pane_tab {
+            return Some(PaneTab { shown: self.here(), history: self.history.clone(), at: self.at });
+        }
+        self.pane_tabs.get(index).cloned()
+    }
+
+    /// Window ▸ Move Tab to New Window.
+    pub(crate) fn move_tab_to_new_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pane_tabs.len() < 2 {
+            return;
+        }
+        let Some(tab) = self.tab_now(self.pane_tab) else {
+            return;
+        };
+        self.close_pane_tab(self.pane_tab, window, cx);
+        let opened = crate::open_finder_window(tab.shown, cx);
+        opened
+            .update(cx, |demo, window, cx| {
+                demo.take_tabs(vec![tab], 0, window, cx);
+            })
+            .ok();
+    }
+
+    /// Window ▸ Merge All Windows: every other window's tabs join this pane's.
+    pub(crate) fn merge_all_windows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let here = window.window_handle();
+        let mut joined = Vec::new();
+        for other in crate::navigate::browser_windows(cx) {
+            if gpui::AnyWindowHandle::from(other) == here {
+                continue;
+            }
+            other
+                .update(cx, |demo, window, cx| {
+                    joined.extend(demo.all_tabs(cx));
+                    window.remove_window();
+                })
+                .ok();
+        }
+        if joined.is_empty() {
+            return;
+        }
+        self.sync_pane_tabs();
+        self.pane_tabs.extend(joined);
+        self.tab_hover = None;
+        cx.notify();
+    }
+
+    /// This window's tabs, the split's right side's after its own.
+    fn all_tabs(&mut self, cx: &mut Context<Self>) -> Vec<PaneTab> {
+        self.sync_pane_tabs();
+        let mut tabs = self.pane_tabs.clone();
+        if let Some(peer) = &self.peer {
+            tabs.extend(peer.update(cx, |peer, cx| peer.all_tabs(cx)));
+        }
+        tabs
+    }
+
+    /// This pane shows `tabs` instead of its own, `active` in front.
+    pub(crate) fn take_tabs(
+        &mut self,
+        tabs: Vec<PaneTab>,
+        active: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if tabs.is_empty() {
+            return;
+        }
+        self.pane_tab = active.min(tabs.len() - 1);
+        self.pane_tabs = tabs;
+        self.tab_hover = None;
+        self.restore_pane_tab(window, cx);
+        cx.notify();
+    }
+
+    /// The window's tabs for the next launch: the folders they show, the
+    /// active one's index.
+    pub(crate) fn kept_tabs(&mut self) -> (Vec<&'static str>, usize) {
+        self.sync_pane_tabs();
+        (self.pane_tabs.iter().map(|tab| tab.shown).collect(), self.pane_tab)
+    }
+
+    /// A tab is dragged over this pane's list: it can drop there when it
+    /// would split this window (from its own strip, unsplit) or move to this
+    /// side (from the other side's strip).
+    pub(crate) fn tab_drag_moved(
+        &mut self,
+        event: &DragMoveEvent<PaneTabDrag>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let over = event.bounds.contains(&event.event.position) && self.accepts(event.drag(cx), cx);
+        if self.tab_drop_hover != over {
+            self.tab_drop_hover = over;
+            cx.notify();
+        }
+    }
+
+    fn accepts(&self, drag: &PaneTabDrag, cx: &Context<Self>) -> bool {
+        let ours = drag.from == cx.entity().downgrade();
+        if self.split_shown() { !ours } else { ours && self.pane_tabs.len() > 1 }
+    }
+
+    /// A dragged tab let go over this pane's list.
+    pub(crate) fn tab_dropped(&mut self, drag: &PaneTabDrag, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab_drop_hover = false;
+        if !self.accepts(drag, cx) {
+            return;
+        }
+        if !self.split_shown() {
+            // Off this window's own strip: the tab opens the split's right side.
+            let Some(tab) = self.tab_now(drag.index) else {
+                return;
+            };
+            self.close_pane_tab(drag.index, window, cx);
+            self.open_split_with(tab, window, cx);
+            return;
+        }
+        // From the other side: it joins this side's tabs, in front.
+        let Some(from) = drag.from.upgrade() else {
+            return;
+        };
+        let Some(tab) = from.read(cx).tab_now(drag.index) else {
+            return;
+        };
+        self.sync_pane_tabs();
+        self.pane_tabs.push(tab);
+        self.pane_tab = self.pane_tabs.len() - 1;
+        self.restore_pane_tab(window, cx);
+        window.focus(&self.focus, cx);
+        cx.notify();
+        // The other side lets it go once this update ends: closing its last
+        // tab closes that side, which reaches back into this one.
+        let index = drag.index;
+        window.defer(cx, move |window, cx| {
+            from.update(cx, |from, cx| from.close_pane_tab(index, window, cx));
+        });
+    }
+
+    /// The drop target over this pane's list while a tab is dragged: the
+    /// right half where a split would open, or the whole side it would move
+    /// to, lit while the tab is over it.
+    pub(crate) fn tab_drop_zone(&mut self, top: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !cx.has_active_drag() {
+            self.tab_drop_hover = false;
+            return None;
+        }
+        if !self.split_shown() && self.pane_tabs.len() < 2 {
+            return None;
+        }
+        let half = !self.split_shown();
+        let lit = self.tab_drop_hover.then(|| {
+            div().absolute().inset(px(6.)).child(
+                native_rule(("ng.finder.tab.drop", cx.entity_id().as_u64()))
+                    .corner_radius(12.)
+                    .tint(system_color(SystemColor::ControlAccent).opacity(0.18)),
+            )
+        });
+        Some(
+            div()
+                .id(("ng.finder.tab.drop.zone", cx.entity_id().as_u64()))
+                .absolute()
+                .top(px(top))
+                .bottom_0()
+                .right_0()
+                .when(half, |zone| zone.w(gpui::relative(0.5)))
+                .when(!half, |zone| zone.left_0())
+                .on_drag_move(cx.listener(Self::tab_drag_moved))
+                .on_drop(cx.listener(|this, drag: &PaneTabDrag, window, cx| this.tab_dropped(drag, window, cx)))
+                .children(lit)
+                .into_any_element(),
+        )
     }
 
     /// Closes a tab; the last one closes this side of the split.
@@ -273,7 +513,11 @@ impl FinderDemo {
                             .tint(SystemColor::SecondaryLabel),
                     )
             });
-            let label_w = (tab_w - 2. * (CLOSE_BOX + 8.)).max(12.);
+            // Room for the close button on both sides only while it shows and
+            // the tab is wide enough; otherwise the title takes the tab.
+            let symmetric = tab_w - 2. * (CLOSE_BOX + 8.);
+            let label_w = if hovered && symmetric >= 40. { symmetric } else { (tab_w - 16.).max(12.) };
+            let drag = PaneTabDrag { from: cx.entity().downgrade(), index, title: title.clone() };
             tabs = tabs.child(
                 div()
                     .id(("ng.finder.pane.tab", key(6, index)))
@@ -304,6 +548,7 @@ impl FinderDemo {
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| this.pick_pane_tab(index, window, cx)),
                     )
+                    .on_drag(drag, |drag, _, _, cx| cx.new(|_| TabGhost(drag.title.clone())))
                     .child(
                         div().w(px(label_w)).flex_none().child(
                             native_label(("ng.finder.pane.tab.title", key(7, index)), &title)

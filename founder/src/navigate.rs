@@ -95,7 +95,6 @@ pub(crate) fn browser_windows(cx: &App) -> Vec<WindowHandle<FinderDemo>> {
     }
     windows
         .into_iter()
-        .filter(|window| !crate::spare::is_spare(*window))
         .filter_map(|window| window.downcast::<FinderDemo>())
         .collect()
 }
@@ -293,6 +292,16 @@ impl FinderDemo {
 
     pub(crate) fn go(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         self.visit(id, true, window, cx);
+    }
+
+    /// Shows `id` as the start of a new history: a new tab's first folder.
+    pub(crate) fn go_fresh(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(listing) = crate::smart::listing(id) {
+            self.show_tag(listing, window, cx);
+            return;
+        }
+        let arriving = Arriving { history: vec![id], at: 0, recent: true, chosen: None };
+        self.travel(arriving, true, window, cx);
     }
 
     fn visit(&mut self, id: &'static str, hold: bool, window: &mut Window, cx: &mut Context<Self>) {

@@ -269,6 +269,15 @@ pub(crate) fn set_setting_flags<'a>(key: &str, flags: impl IntoIterator<Item = (
     unsafe { defaults().setObject_forKey(Some(value), &NSString::from_str(key)) };
 }
 
+/// View ▸ Show Tab Bar: the bar shows even while a window holds one tab.
+pub(crate) fn tab_bar_always() -> bool {
+    setting_on("ng.finder.tabBarAlways", false)
+}
+
+pub(crate) fn set_tab_bar_always(on: bool) {
+    set_setting_on("ng.finder.tabBarAlways", on);
+}
+
 pub(crate) fn opens_folders_in_tabs() -> bool {
     setting_on("FinderSpawnTab", true)
 }

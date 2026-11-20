@@ -95,6 +95,12 @@ actions!(
         NewFolder,
         NewFolderWithSelection,
         NewTab,
+        CloseTab,
+        NextTab,
+        PreviousTab,
+        MoveTabToNewWindow,
+        MergeAllWindows,
+        ToggleTabBar,
         NewWindow,
         MakeAlias,
         OpenSelection,
@@ -191,6 +197,11 @@ struct Mirror {
     status_bar: bool,
     options: bool,
     split: bool,
+    /// The tabs of the pane in use, and whether its tab bar shows with one tab.
+    tabs: usize,
+    tab_bar: bool,
+    /// Other browser windows whose tabs Merge All Windows would take.
+    others: bool,
 }
 
 #[derive(Default)]
@@ -234,6 +245,9 @@ thread_local! {
             status_bar: false,
             options: false,
             split: false,
+            tabs: 1,
+            tab_bar: false,
+            others: false,
         })
     };
     // The front window's; WORKED caches whichever window's toolbar asked last.
@@ -341,6 +355,9 @@ pub(crate) fn remember(demo: &FinderDemo, cx: &App) {
         status_bar: demo.status_bar_shown,
         options: crate::options::shown(cx),
         split: demo.in_pane || demo.peer.is_some(),
+        tabs: demo.pane_tabs.len().max(1),
+        tab_bar: crate::prefs::tab_bar_always(),
+        others: crate::navigate::browser_windows(cx).len() > 1,
     });
 }
 
@@ -415,6 +432,8 @@ fn enabled(action: &dyn Action) -> bool {
             _ if action.partial_eq(&ShowOriginal) => chosen.original,
             _ if one_of(action, &[&GetInfo, &GetSummaryInfo]) => picked || mirror.info,
             _ if one_of(action, &[&EjectSelection, &EjectOne, &EjectAll]) => chosen.ejectable,
+            _ if one_of(action, &[&NextTab, &PreviousTab, &MoveTabToNewWindow]) => mirror.tabs > 1,
+            _ if action.partial_eq(&MergeAllWindows) => mirror.others,
             _ if action.partial_eq(&Back) => mirror.back,
             _ if action.partial_eq(&Forward) => mirror.forward,
             _ if action.partial_eq(&CleanUpSelection) => mirror.cleans_up && picked,
@@ -567,6 +586,10 @@ fn titled(action: &dyn Action) -> Option<SharedString> {
                 flip(mirror.pathname_bar, "Pathname Bar")
             }
             _ if action.partial_eq(&ToggleStatusBar) => flip(mirror.status_bar, "Status Bar"),
+            _ if action.partial_eq(&CloseTab) => {
+                if mirror.tabs > 1 || mirror.split { "Close Tab" } else { "Close Window" }.into()
+            }
+            _ if action.partial_eq(&ToggleTabBar) => flip(mirror.tab_bar || mirror.tabs > 1, "Tab Bar"),
             _ if action.partial_eq(&ToggleSplit) => {
                 if mirror.split { "Close Split View" } else { "Split View" }.into()
             }
@@ -583,12 +606,24 @@ fn titled(action: &dyn Action) -> Option<SharedString> {
     })
 }
 
+/// Closes the key window as its close button would, once gpui is done with
+/// this event (AppKit asks the window's delegate, which reaches into gpui).
+fn close_key_window() {
+    let close = RcBlock::new(|| {
+        let window = MainThreadMarker::new()
+            .and_then(|mtm| objc2_app_kit::NSApplication::sharedApplication(mtm).keyWindow());
+        if let Some(window) = window {
+            window.performClose(None);
+        }
+    });
+    unsafe { NSRunLoop::mainRunLoop().performBlock(&close) };
+}
+
 fn cycle_windows(_: &CycleWindows, cx: &mut App) {
     let windows: Vec<AnyWindowHandle> = cx
         .windows()
         .into_iter()
         .filter(|window| window.downcast::<FinderDemo>().is_some())
-        .filter(|window| !crate::spare::is_spare(*window))
         .collect();
     let Some(&first) = windows.first() else {
         return;
@@ -633,6 +668,30 @@ pub(crate) fn install(cx: &mut App) {
     });
     // gpui folds Shift into the key of a punctuation chord: shift-period arrives as ">".
     cx.bind_keys([KeyBinding::new("cmd->", ToggleHidden, None)]);
+    // The shortcuts pressed most go to the window first, as gpui bindings:
+    // through the menu bar, AppKit flashes the menu's title (a display flush
+    // on its way back) and throttles a key held or pressed in quick
+    // succession with a sleep on the main thread. The menus still show them,
+    // and still answer them wherever no list has the focus.
+    let list = Some(crate::app::LIST_CONTEXT);
+    cx.bind_keys([
+        KeyBinding::new("cmd-t", NewTab, list),
+        KeyBinding::new("cmd-w", CloseTab, list),
+        KeyBinding::new("ctrl-tab", NextTab, list),
+        KeyBinding::new("ctrl-shift-tab", PreviousTab, list),
+        KeyBinding::new("cmd-shift-t", ToggleTabBar, list),
+        KeyBinding::new("cmd-alt-v", ToggleSplit, list),
+        KeyBinding::new("cmd-1", ViewIcons, list),
+        KeyBinding::new("cmd-2", ViewList, list),
+        KeyBinding::new("cmd-3", ViewColumns, list),
+        KeyBinding::new("cmd-4", ViewGallery, list),
+        KeyBinding::new("cmd-shift-p", TogglePreview, list),
+        KeyBinding::new("cmd-alt-p", TogglePathBar, list),
+        KeyBinding::new("cmd-/", ToggleStatusBar, list),
+        KeyBinding::new("cmd-n", NewWindow, list),
+    ]);
+    // ⌘W in a window that isn't a Finder window (Get Info, Settings): close it.
+    cx.on_action(|_: &CloseTab, _| close_key_window());
     on_menu_state(checked);
     on_menu_enabled(enabled);
     on_menu_title(titled);
@@ -691,7 +750,7 @@ fn file_rows() -> Vec<MenuCommand> {
         MenuCommand::new("New Folder", NewFolder).key("cmd-shift-n"),
         MenuCommand::new("New Folder with Selection", NewFolderWithSelection).key("cmd-ctrl-n"),
         MenuCommand::new("New Smart Folder", NewSmartFolder),
-        MenuCommand::appkit("New Tab", c"newWindowForTab:").key("cmd-t"),
+        MenuCommand::new("New Tab", NewTab).key("cmd-t"),
         MenuCommand::new("Open", OpenSelection).key("cmd-o"),
         MenuCommand::new("Open in New Tab", OpenInNewTab)
             .key("cmd-ctrl-o")
@@ -703,7 +762,7 @@ fn file_rows() -> Vec<MenuCommand> {
         MenuCommand::new("Always Open With", AlwaysOpenWithRow)
             .filled(|| open_with_rows(true))
             .option_alternate(),
-        MenuCommand::appkit("Close Window", c"performClose:").key("cmd-w"),
+        MenuCommand::new("Close Window", CloseTab).key("cmd-w"),
         MenuCommand::separator(),
         MenuCommand::new("Get Info", GetInfo).key("cmd-i"),
         MenuCommand::new("Show Inspector", ShowInspector)
@@ -805,8 +864,7 @@ fn view_rows() -> Vec<MenuCommand> {
             MenuCommand::new("Tags", CleanUpByTags).key("cmd-alt-7"),
         ]),
         MenuCommand::separator(),
-        MenuCommand::appkit("Show Tab Bar", c"toggleTabBar:").key("cmd-shift-t"),
-        MenuCommand::appkit("Show All Tabs", c"toggleTabOverview:").key("cmd-shift-\\"),
+        MenuCommand::new("Show Tab Bar", ToggleTabBar).key("cmd-shift-t"),
         MenuCommand::separator(),
         MenuCommand::new("Split View", ToggleSplit).key("cmd-alt-v"),
         MenuCommand::appkit("Show Sidebar", c"toggleSidebar:").key("cmd-ctrl-s"),
@@ -857,14 +915,10 @@ fn window_rows() -> Vec<MenuCommand> {
         MenuCommand::appkit("Bring All to Front", c"arrangeInFront:"),
         MenuCommand::new("Cycle Through Windows", CycleWindows).key("cmd-`"),
         MenuCommand::separator(),
-        MenuCommand::appkit("Show Previous Tab", c"selectPreviousTab:")
-            .key("ctrl-shift-tab")
-            .to_main_window(),
-        MenuCommand::appkit("Show Next Tab", c"selectNextTab:")
-            .key("ctrl-tab")
-            .to_main_window(),
-        MenuCommand::appkit("Move Tab to New Window", c"moveTabToNewWindow:").to_main_window(),
-        MenuCommand::appkit("Merge All Windows", c"mergeAllWindows:").to_main_window(),
+        MenuCommand::new("Show Previous Tab", PreviousTab).key("ctrl-shift-tab"),
+        MenuCommand::new("Show Next Tab", NextTab).key("ctrl-tab"),
+        MenuCommand::new("Move Tab to New Window", MoveTabToNewWindow),
+        MenuCommand::new("Merge All Windows", MergeAllWindows),
         MenuCommand::separator(),
         MenuCommand::new("Show Progress Window", ShowProgressWindow),
     ]
@@ -1025,6 +1079,21 @@ impl FinderDemo {
             .on_action(cx.listener(|this, _: &NewTab, window, cx| {
                 this.open_tab(super::actions::new_window_target(), window, cx);
             }))
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| this.close_tab(window, cx)))
+            .on_action(cx.listener(|this, _: &NextTab, window, cx| this.step_pane_tab(1, window, cx)))
+            .on_action(cx.listener(|this, _: &PreviousTab, window, cx| {
+                this.step_pane_tab(-1, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &MoveTabToNewWindow, window, cx| {
+                this.move_tab_to_new_window(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &MergeAllWindows, window, cx| {
+                this.merge_all_windows(window, cx);
+            }))
+            .on_action(cx.listener(|_, _: &ToggleTabBar, _, cx| {
+                crate::prefs::set_tab_bar_always(!crate::prefs::tab_bar_always());
+                cx.defer(|cx| crate::settings::each_window(cx, |_, cx| cx.notify()));
+            }))
             .on_action(cx.listener(run_act::<NewFolder>(Act::NewFolder)))
             .on_action(cx.listener(run_act::<NewFolderWithSelection>(Act::NewFolderWith)))
             .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste(Pasting::Copy, cx)))
@@ -1155,17 +1224,25 @@ impl FinderDemo {
             .on_action(cx.listener(run_act::<CleanUpByTags>(Act::CleanUpBy(Column::Tags))))
             .on_action(cx.listener(run_act::<ArrangeNone>(Act::Arrange(Arrangement::Free))))
             .on_action(cx.listener(run_act::<ArrangeGrid>(Act::Arrange(Arrangement::Grid))))
+            // The window's sidebar, preview and path bar: a split's right
+            // pane passes these to the window's own pane.
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
-                if let Some(sidebar) = this.sidebar.as_ref() {
-                    sidebar.toggle();
-                }
-                cx.notify();
+                this.on_window_pane(cx, |this, cx| {
+                    if let Some(sidebar) = this.sidebar.as_ref() {
+                        sidebar.toggle();
+                    }
+                    cx.notify();
+                });
             }))
-            .on_action(cx.listener(|this, _: &TogglePreview, _, cx| this.toggle_preview(cx)))
+            .on_action(cx.listener(|this, _: &TogglePreview, _, cx| {
+                this.on_window_pane(cx, |this, cx| this.toggle_preview(cx));
+            }))
             .on_action(cx.listener(|this, _: &TogglePathBar, _, cx| {
-                this.path_bar_shown = !this.path_bar_shown;
-                crate::prefs::set_shows_path_bar(this.path_bar_shown);
-                cx.notify();
+                this.on_window_pane(cx, |this, cx| {
+                    this.path_bar_shown = !this.path_bar_shown;
+                    crate::prefs::set_shows_path_bar(this.path_bar_shown);
+                    cx.notify();
+                });
             }))
             .on_action(cx.listener(|this, _: &TogglePathnameBar, window, cx| {
                 this.toggle_pathname_bar(window, cx);

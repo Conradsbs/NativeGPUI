@@ -11,7 +11,7 @@ use native_gpui::{MenuEntry, MenuView, NativeContextMenu, native_context_menu};
 
 pub(crate) use self::actions::{Act, open_first_window};
 pub(crate) use self::bar::{
-    Back, CopyNames, Forward, NewTab, SelectAll, ShowClipboard, ShowProgressWindow, ZoomIn,
+    Back, CopyNames, Forward, SelectAll, ShowClipboard, ShowProgressWindow, ZoomIn,
     ZoomOut, chosen_state, go_rows, install, open_mac_help, remember,
 };
 pub(crate) use self::context::{background, header, item, sidebar};

@@ -30,6 +30,15 @@ pub fn window_tabs(window: &Window, action: impl Action, cx: &mut App) {
     teach_new_tab(mtm);
 }
 
+/// Keeps `window` out of AppKit's window tabs, for an app that draws its own:
+/// no tab bar, no Window menu tab rows, and "Prefer tabs" in System Settings
+/// never folds a new window into another.
+pub fn no_window_tabs(window: &Window) {
+    let ns_window = gpui_window(window);
+    NSWindow::setAllowsAutomaticWindowTabbing(false, MainThreadMarker::from(&*ns_window));
+    ns_window.setTabbingMode(NSWindowTabbingMode::Disallowed);
+}
+
 pub fn set_trailing_inset(window: &Window, points: f32) {
     let ns_window = gpui_window(window);
     let Some(accessory) = tab_bar_accessory(&ns_window) else {

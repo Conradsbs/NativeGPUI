@@ -28,7 +28,7 @@ pub use bridge::root::{
     window_options,
 };
 pub use chrome::sidebar::*;
-pub use chrome::tabs::{add_tab, set_trailing_inset, tab_bar_height, window_tabs};
+pub use chrome::tabs::{add_tab, no_window_tabs, set_trailing_inset, tab_bar_height, window_tabs};
 pub use chrome::window_chrome::*;
 pub use chrome::{sidebar, window_chrome};
 pub use controls::*;

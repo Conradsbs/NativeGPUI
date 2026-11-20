@@ -52,8 +52,7 @@ mod smart;
 mod sound;
 mod tag_editor;
 mod latency;
-mod spare;
-mod tab_split;
+mod warm;
 mod tags;
 mod terms;
 mod thumbs;
@@ -153,25 +152,13 @@ fn main() {
         .detach();
         let restored = keep::reopen(cx);
         file_viewer::follow(restored, cx);
-        tab_split::follow(cx);
         latency::watch_stalls();
-        spare::warm_input_source();
-        // A spare tab waits from the start, so the first ⌘T is instant too.
+        warm::warm_input_source();
         cx.spawn(async move |cx| {
-            cx.background_executor().timer(std::time::Duration::from_millis(900)).await;
-            cx.update(|cx| {
-                let front = navigate::browser_windows(cx).into_iter().next();
-                let bounds = front.and_then(|front| {
-                    front.update(cx, |_, window, _| window.window_bounds()).ok()
-                });
-                if let Some(bounds) = bounds {
-                    spare::warm(menus::actions::new_window_target(), bounds, cx);
-                }
-            });
-            cx.background_executor().timer(std::time::Duration::from_millis(300)).await;
+            cx.background_executor().timer(std::time::Duration::from_millis(1200)).await;
             // Not inside an update: AppKit validates the items through the
             // app, which must not be borrowed then.
-            spare::warm_menus();
+            warm::warm_menus();
         })
         .detach();
         keep::follow_quit(cx);
@@ -218,27 +205,6 @@ pub(crate) fn open_finder_window(start: &'static str, cx: &mut App) -> WindowHan
     finder_window(start, bounds, true, true, cx)
 }
 
-pub(crate) fn open_finder_tab(
-    start: &'static str,
-    bounds: WindowBounds,
-    cx: &mut App,
-) -> WindowHandle<FinderDemo> {
-    finder_window(start, bounds, false, false, cx)
-}
-
-/// A tab that shows `seed`'s listing of `start` from its first frame.
-pub(crate) fn open_finder_tab_seeded(
-    start: &'static str,
-    seed: Option<data::Folders>,
-    bounds: WindowBounds,
-    cx: &mut App,
-) -> WindowHandle<FinderDemo> {
-    app::seed_next(seed);
-    let tab = finder_window(start, bounds, false, false, cx);
-    app::seed_next(None);
-    tab
-}
-
 fn finder_window(
     start: &'static str,
     bounds: WindowBounds,
@@ -250,7 +216,8 @@ fn finder_window(
         WindowOptions {
             window_bounds: Some(bounds),
             show,
-            tabbing_identifier: Some("ng.finder".into()),
+            // Tabs are drawn in the window (`chrome::pane_tabs`), never AppKit's.
+            tabbing_identifier: None,
             ..window_options()
         },
         |window, cx| {
@@ -259,7 +226,7 @@ fn finder_window(
             } else {
                 save_frame(window, FRAME);
             }
-            native_gpui::window_tabs(window, menus::NewTab, cx);
+            native_gpui::no_window_tabs(window);
             data::ask_servers_once_drawn(window);
             cx.new(|cx| {
                 cx.observe_global::<SystemTheme>(|_, cx| cx.notify())

@@ -191,29 +191,9 @@ impl Render for FinderDemo {
                 window.request_animation_frame();
             }
         }
-        // The drop preview for a dragged tab covers the list exactly.
         let viewport = window.viewport_size();
-        let mut under = f32::from(metrics.bottom);
-        if self.path_bar_shown && !airdrop {
-            under += PATH_H;
-        }
-        if self.pathname_bar_shown {
-            under += crate::chrome::pathname::BAR_H;
-        }
-        if self.status_bar_shown {
-            under += crate::chrome::status_bar::BAR_H;
-        }
-        crate::tab_split::publish(
-            window,
-            crate::tab_split::ListArea {
-                left: f64::from(f32::from(metrics.left)),
-                top: f64::from(f32::from(metrics.top)),
-                right: f64::from(f32::from(viewport.width - metrics.right)),
-                bottom: f64::from(under),
-                height: f64::from(f32::from(viewport.height)),
-            },
-        );
         let peer = self.peer.clone();
+        let tab_drop = self.tab_drop_zone(f32::from(metrics.top), cx);
         let strip = self.tab_strip_shown().then(|| {
             let inner = f32::from(viewport.width - metrics.left - metrics.right);
             let share = if peer.is_some() { 1. - self.peer_frac } else { 1. };
@@ -227,25 +207,46 @@ impl Render for FinderDemo {
         // One toolbar edge across both panes: AppKit gives its pocket to one
         // scroll view, so two would meet in a hard line at the divider. It
         // comes first so the panes' headers and tabs stay above it.
-        let shared_band = peer.is_some().then(|| {
+        // Only when both sides' lists start at the same height: a side
+        // without column headers (icons, columns) would sit under the other's
+        // header band, so then each side gets its own edge, meeting at the
+        // divider line.
+        let shared_band = peer.as_ref().map(|peer| {
             let header = if list_view { HEADER_H } else { 0. };
+            let peer_list = {
+                let peer = peer.read(cx);
+                peer.view == LIST_VIEW && !peer.airdrop_shown()
+            };
+            let peer_header = if peer_list { HEADER_H } else { 0. };
             // AppKit sizes the edge to the toolbar plus this; the tab strip
             // under the toolbar belongs to the band too, or the band ends at it.
             let scope = self.scope_h();
             let strip = self.tab_strip_h();
+            let owner = cx.entity_id().as_u64();
+            let edge = |owner: u64, header: f32| {
+                band_edge(owner, metrics.top + px(scope + header), px(strip + scope + header), px(0.), false)
+            };
+            let start = if list_view { px(0.) } else { metrics.left };
+            let end = viewport.width - metrics.right;
+            if header == peer_header {
+                return div().absolute().top_0().left(start).w(end - start).h(viewport.height).child(edge(owner, header));
+            }
+            let divider = metrics.left + px(split_inner * (1. - self.peer_frac));
             div()
                 .absolute()
                 .top_0()
-                .left(if list_view { px(0.) } else { metrics.left })
-                .w(viewport.width - metrics.right - if list_view { px(0.) } else { metrics.left })
-                .h(viewport.height)
-                .child(band_edge(
-                    cx.entity_id().as_u64(),
-                    metrics.top + px(scope + header),
-                    px(strip + scope + header),
-                    px(0.),
-                    false,
-                ))
+                .left_0()
+                .size_full()
+                .child(div().absolute().top_0().left(start).w(divider - start).h(viewport.height).child(edge(owner, header)))
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left(divider)
+                        .w(end - divider)
+                        .h(viewport.height)
+                        .child(edge(owner + (1 << 40), peer_header)),
+                )
         });
         // One hairline under both sides' tabs, unbroken at the divider.
         let shared_rule = (peer.is_some()
@@ -330,7 +331,8 @@ impl Render for FinderDemo {
                                                 .top(strip_top)
                                                 .left(if under_sidebar { strip_left } else { px(0.) })
                                                 .child(strip)
-                                        })),
+                                        }))
+                                        .children(tab_drop),
                                 )
                                 .children(peer.map(|peer| {
                                     div()
@@ -746,6 +748,7 @@ impl FinderDemo {
             .map(|name| self.save_sheet(name, cx));
         let strip_top = self.pane_top.get();
         let strip = self.tab_strip(self.pane_room.get(), cx);
+        let tab_drop = self.tab_drop_zone(f32::from(metrics.top), cx);
         div()
             .size_full()
             .relative()
@@ -815,6 +818,7 @@ impl FinderDemo {
                     .children(save_sheet),
             )
             .child(div().absolute().top(strip_top).left_0().child(strip))
+            .children(tab_drop)
             .into_any_element()
     }
 }

@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use finder_fs::ops::{Conflict, Op, Restore};
-use gpui::{AnyWindowHandle, 
+use gpui::{
     App, Bounds, Context, Pixels, Point, SharedString, Window, WindowHandle, point, px, size,
 };
 use native_gpui::surfaces::SurfaceEdge;
@@ -562,37 +562,11 @@ impl FinderDemo {
         (!self.selected.iter().any(goes)).then(|| next.clone())
     }
 
-    pub(crate) fn open_tab(&self, id: &'static str, window: &Window, cx: &mut Context<Self>) {
+    /// Opens `id` as a new tab of this pane, beside the one in use. Tabs are
+    /// drawn in the window, so it shows on the next frame.
+    pub(crate) fn open_tab(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         crate::latency::begin("new tab");
-        let host = window.window_handle();
-        let bounds = window.window_bounds();
-        let start = if is_listing(id) { self.here() } else { id };
-        // A waiting spare joins the group drawn: attached and painted in one
-        // transaction, so it never shows blank or untitled.
-        let spare_target = new_window_target();
-        if let Some(tab) = crate::spare::take(id, || self.listing_of(start), cx) {
-            crate::latency::expect(AnyWindowHandle::from(tab).window_id());
-            tab.update(cx, |_, tab, cx| {
-                crate::spare::adopt(tab);
-                native_gpui::add_tab(host, tab, cx);
-            })
-            .ok();
-            crate::spare::warm_later(spare_target, bounds, cx);
-            return;
-        }
-        let seed = self.listing_of(start);
-        cx.defer(move |cx| {
-            let tab = crate::open_finder_tab_seeded(start, seed, bounds, cx);
-            crate::latency::expect(AnyWindowHandle::from(tab).window_id());
-            tab.update(cx, |demo: &mut FinderDemo, tab, cx| {
-                if start != id {
-                    demo.show_tag(id, tab, cx);
-                }
-                native_gpui::add_tab(host, tab, cx);
-            })
-            .ok();
-            crate::spare::warm_later(spare_target, bounds, cx);
-        });
+        self.open_pane_tab(SharedString::new_static(id), window, cx);
     }
 
     pub(crate) fn open_new_window(&self, cx: &mut Context<Self>) {

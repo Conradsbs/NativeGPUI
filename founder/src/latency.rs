@@ -52,13 +52,6 @@ pub(crate) fn begin(what: &'static str) {
     PENDING.set(Some(Pending { what, input: input_age(), at: Instant::now(), drawn: None, only: None }));
 }
 
-/// The action under way shows in `window`: other windows' frames don't count.
-pub(crate) fn expect(window: gpui::WindowId) {
-    if let Some(mut pending) = PENDING.take() {
-        pending.only = Some(window);
-        PENDING.set(Some(pending));
-    }
-}
 
 /// A one-off measurement, written as is.
 pub(crate) fn note(what: &str, ms: f64) {

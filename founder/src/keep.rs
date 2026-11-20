@@ -3,23 +3,22 @@ use std::path::Path;
 use std::ptr::NonNull;
 
 use block2::StackBlock;
-use gpui::{AnyWindowHandle, App, Bounds, WindowBounds, WindowHandle, point, px, size};
-use objc2::rc::Retained;
+use gpui::{AnyWindowHandle, App, Bounds, WindowBounds, point, px, size};
 use objc2::runtime::AnyObject;
-use objc2::{MainThreadMarker, sel};
+use objc2::sel;
 use objc2_app_kit::{
-    NSApplication, NSMenuDidSendActionNotification, NSMenuItem, NSMenuWillSendActionNotification,
-    NSWindow,
+    NSMenuDidSendActionNotification, NSMenuItem, NSMenuWillSendActionNotification,
 };
 use objc2_foundation::{
     NSArray, NSDictionary, NSNotification, NSNotificationCenter, NSNumber, NSProcessInfo, NSString,
 };
 
-use crate::app::FinderDemo;
 use crate::data::intern;
 use crate::frame::ns_window;
 use crate::prefs::defaults;
-use crate::{finder_window, open_finder_tab};
+use crate::chrome::pane_tabs::PaneTab;
+use crate::finder_window;
+use crate::navigate::browser_windows;
 
 const KEPT: &str = "ng.finder.kept";
 
@@ -113,23 +112,26 @@ pub(crate) fn reopen(cx: &mut App) -> bool {
     if groups.is_empty() {
         return false;
     }
+    // One window per group, its lines its tabs (older launches kept one line
+    // per AppKit window tab, which come back as tabs the same way).
     let mut fronts: Vec<AnyWindowHandle> = Vec::new();
     for group in groups.iter().rev() {
         let bounds = group[0].bounds;
-        let mut front = None;
-        let mut host: Option<AnyWindowHandle> = None;
-        for kept in group {
-            let handle = match host {
-                None => finder_window(kept.folder, bounds, false, true, cx),
-                Some(_) => open_finder_tab(kept.folder, bounds, cx),
-            };
-            join(handle, host, kept.view, cx);
-            host = Some(handle.into());
-            if kept.selected {
-                front = host;
-            }
-        }
-        fronts.extend(front.or(host));
+        let active = group.iter().position(|kept| kept.selected).unwrap_or(0);
+        let handle = finder_window(group[active].folder, bounds, false, true, cx);
+        let tabs: Vec<PaneTab> = group.iter().map(|kept| PaneTab::fresh(kept.folder)).collect();
+        let view = group[active].view;
+        handle
+            .update(cx, |demo, window, cx| {
+                if demo.view != view {
+                    demo.browse_as(view, window, cx);
+                }
+                if tabs.len() > 1 {
+                    demo.take_tabs(tabs, active, window, cx);
+                }
+            })
+            .ok();
+        fronts.push(handle.into());
     }
     cx.spawn(async move |cx| {
         for front in fronts {
@@ -146,72 +148,33 @@ pub(crate) fn reopen(cx: &mut App) -> bool {
     true
 }
 
-fn join(tab: WindowHandle<FinderDemo>, host: Option<AnyWindowHandle>, view: usize, cx: &mut App) {
-    tab.update(cx, |demo, window, cx| {
-        if demo.view != view {
-            demo.browse_as(view, window, cx);
-        }
-        if let Some(host) = host {
-            native_gpui::add_tab(host, window, cx);
-        }
-    })
-    .ok();
-}
-
 fn save(cx: &mut App) {
-    let mut open: Vec<(Retained<NSWindow>, String)> = Vec::new();
-    for handle in cx.windows() {
-        if crate::spare::is_spare(handle) {
-            continue;
-        }
-        let Some(finder) = handle.downcast::<FinderDemo>() else {
-            continue;
-        };
-        let read = finder.update(cx, |demo, window, _| {
-            let ns = ns_window(window)?;
+    // Front to back: each window a group, each of its tabs a line.
+    let mut lines = Vec::new();
+    for (group, handle) in browser_windows(cx).into_iter().enumerate() {
+        let read = handle.update(cx, |demo, window, _| {
             let (state, bounds) = match window.window_bounds() {
                 WindowBounds::Windowed(bounds) => ("w", bounds),
                 WindowBounds::Maximized(bounds) => ("m", bounds),
                 WindowBounds::Fullscreen(bounds) => ("f", bounds),
             };
-            let line = format!(
-                "{}\t{state}\t{}\t{}\t{}\t{}\t{}",
-                demo.view,
-                f32::from(bounds.origin.x),
-                f32::from(bounds.origin.y),
-                f32::from(bounds.size.width),
-                f32::from(bounds.size.height),
-                demo.here(),
-            );
-            Some((ns, line))
+            let (tabs, active) = demo.kept_tabs();
+            tabs.into_iter()
+                .enumerate()
+                .map(|(index, folder)| {
+                    format!(
+                        "{group}\t{}\t{}\t{state}\t{}\t{}\t{}\t{}\t{folder}",
+                        u8::from(index == active),
+                        demo.view,
+                        f32::from(bounds.origin.x),
+                        f32::from(bounds.origin.y),
+                        f32::from(bounds.size.width),
+                        f32::from(bounds.size.height),
+                    )
+                })
+                .collect::<Vec<_>>()
         });
-        open.extend(read.ok().flatten());
-    }
-    let Some(mtm) = MainThreadMarker::new() else {
-        return;
-    };
-    let mut fronts: Vec<Retained<NSWindow>> = NSApplication::sharedApplication(mtm)
-        .orderedWindows()
-        .iter()
-        .collect();
-    fronts.extend(open.iter().map(|(window, _)| window.clone()));
-    let mut lines = Vec::new();
-    let mut group = 0;
-    for front in fronts {
-        let tabs = front
-            .tabbedWindows()
-            .map(|tabs| tabs.iter().collect())
-            .unwrap_or_else(|| vec![front.clone()]);
-        let mut any = false;
-        for tab in tabs {
-            let Some(at) = open.iter().position(|(window, _)| *window == tab) else {
-                continue;
-            };
-            let (_, line) = open.swap_remove(at);
-            lines.push(format!("{group}\t{}\t{line}", u8::from(tab == front)));
-            any = true;
-        }
-        group += usize::from(any);
+        lines.extend(read.unwrap_or_default());
     }
     let lines: Vec<_> = lines.iter().map(|line| NSString::from_str(line)).collect();
     let lines = NSArray::from_retained_slice(&lines);

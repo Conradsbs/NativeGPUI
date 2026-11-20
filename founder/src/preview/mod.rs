@@ -429,6 +429,13 @@ impl FinderDemo {
         let viewport = window.viewport_size();
         let key = window.is_window_active();
         self.list_focused = self.focus.is_focused(window) && key;
+        self.pane_h = f32::from(viewport.height - metrics.top - metrics.bottom) - RESIZE_EDGE;
+        if self.in_pane {
+            // A split's right pane already took its width from the window's
+            // layout (`render_pane`); this window-wide one would give it the
+            // whole window and push its columns off the side.
+            return;
+        }
         let inner = f32::from(viewport.width) - f32::from(metrics.left) - f32::from(metrics.right);
         // Split, the left pane lists in its own share of the width.
         self.list_room = if self.peer.is_some() {
@@ -436,7 +443,6 @@ impl FinderDemo {
         } else {
             inner
         };
-        self.pane_h = f32::from(viewport.height - metrics.top - metrics.bottom) - RESIZE_EDGE;
         self.fit_name_column();
 
         if metrics.right <= px(DIVIDER_GRAB + RESIZE_EDGE) {
