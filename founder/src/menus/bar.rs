@@ -690,8 +690,27 @@ pub(crate) fn install(cx: &mut App) {
         KeyBinding::new("cmd-/", ToggleStatusBar, list),
         KeyBinding::new("cmd-n", NewWindow, list),
     ]);
-    // ⌘W in a window that isn't a Finder window (Get Info, Settings): close it.
-    cx.on_action(|_: &CloseTab, _| close_key_window());
+    // ⌘W outside a Finder window's list: from a Finder window's preview
+    // panel (a window of its own) it closes that window's tab; from any
+    // other window (Get Info, Settings) it closes that window.
+    cx.on_action(|_: &CloseTab, cx| {
+        let parent = MainThreadMarker::new()
+            .and_then(|mtm| objc2_app_kit::NSApplication::sharedApplication(mtm).keyWindow())
+            .and_then(|key| key.parentWindow());
+        let owner = parent.and_then(|parent| {
+            crate::navigate::browser_windows(cx).into_iter().find(|handle| {
+                handle
+                    .update(cx, |_, window, _| crate::frame::ns_window(window).is_some_and(|ns| ns == parent))
+                    .unwrap_or(false)
+            })
+        });
+        match owner {
+            Some(owner) => {
+                owner.update(cx, |demo, window, cx| demo.close_tab(window, cx)).ok();
+            }
+            None => close_key_window(),
+        }
+    });
     on_menu_state(checked);
     on_menu_enabled(enabled);
     on_menu_title(titled);
