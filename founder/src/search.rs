@@ -46,6 +46,7 @@ pub(crate) fn follow_search_fields(cx: &mut App) {
                             demo.search_editing = false;
                             cx.notify();
                         }
+                        demo.pathname_edit_ended(window, cx);
                     })
                     .ok();
                 }

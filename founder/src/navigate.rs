@@ -339,6 +339,8 @@ impl FinderDemo {
         let id = arriving.id();
         if hold && self.holds_for(id) {
             self.arriving = Some(arriving);
+            // What names the destination (the pathname bar) shows it now.
+            cx.notify();
             self.read_folder(id, cx);
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(HOLD).await;
