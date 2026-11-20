@@ -146,6 +146,33 @@ impl Folders {
         self.pinned = ids.into_iter().collect();
     }
 
+    /// Starts with `from`'s listing of `id` (another window's, already read):
+    /// shown at once, then refreshed by the usual read.
+    pub(crate) fn seed(&mut self, id: &'static str, from: &Folders) {
+        let Some(folder) = from.cache.get(id).filter(|folder| !folder.loading) else {
+            return;
+        };
+        if self.cache.contains_key(id) {
+            return;
+        }
+        self.order.push(id);
+        self.grew += 1;
+        self.changed += 1;
+        self.cache.insert(
+            id,
+            Folder {
+                title: folder.title,
+                parent: folder.parent,
+                crumbs: folder.crumbs.clone(),
+                rows: folder.rows.clone(),
+                staged: None,
+                loading: false,
+                rev: next_rev(),
+                stale: false,
+            },
+        );
+    }
+
     pub(crate) fn has(&self, id: &'static str) -> bool {
         self.cache.contains_key(id)
     }

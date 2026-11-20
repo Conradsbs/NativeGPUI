@@ -96,7 +96,25 @@ impl FinderDemo {
         }
     }
 
+    /// Where the list sits: under the toolbar and, when shown, this side's
+    /// tab strip.
     pub(crate) fn metrics(&self) -> SidebarMetrics {
+        let strip = gpui::px(self.tab_strip_h());
+        if self.in_pane {
+            // A split's right pane sits under the window's toolbar; the
+            // sidebar and the window's bottom bars are the left side's.
+            return SidebarMetrics {
+                top: self.pane_top.get() + strip,
+                ..SidebarMetrics::default()
+            };
+        }
+        let mut metrics = self.sidebar_metrics();
+        metrics.top += strip;
+        metrics
+    }
+
+    /// The sidebar's own insets, without the tab strip.
+    pub(crate) fn sidebar_metrics(&self) -> SidebarMetrics {
         self.sidebar
             .as_ref()
             .map(NativeSidebar::metrics)
@@ -178,8 +196,9 @@ impl FinderDemo {
     }
 
     pub(crate) fn list_content_w(&self) -> f32 {
-        let columns: f32 = self.list_columns.iter().map(|spec| spec.width).sum();
-        let extra = if self.list_columns.is_empty() {
+        let shown = &self.list_columns[..self.fitting_columns()];
+        let columns: f32 = shown.iter().map(|spec| spec.width).sum();
+        let extra = if shown.is_empty() {
             0.
         } else {
             LAST_EXTRA
@@ -191,8 +210,28 @@ impl FinderDemo {
         overflows(self.list_content_w(), self.list_room)
     }
 
+    /// The width the views lay out in: the window's, or on a split window
+    /// this pane's share of it (the left pane's still counts the sidebar,
+    /// which `icon_room` takes off).
+    pub(crate) fn view_width(&self, window: &Window) -> f32 {
+        let full = f32::from(window.viewport_size().width);
+        if self.in_pane {
+            return self.pane_room.get();
+        }
+        if self.peer.is_none() {
+            return full;
+        }
+        // What `icon_room` takes off comes back, so its room is the pane's
+        // visible width: from the sidebar to the divider.
+        let metrics = self.metrics();
+        let inner = full - f32::from(metrics.left) - f32::from(metrics.right);
+        let preview = if self.preview_shown() { self.preview_w } else { 0. };
+        f32::from(metrics.left) + inner * (1. - self.split_target()) + preview
+    }
+
     pub(crate) fn icon_room(&self, width: f32) -> Size<f32> {
-        let pane = if self.preview_shown() {
+        // A split's right pane ends where the window's preview pane starts.
+        let pane = if self.preview_shown() && !self.in_pane {
             self.preview_w
         } else {
             0.
@@ -209,7 +248,7 @@ impl FinderDemo {
     }
 
     pub(crate) fn fits(&self, window: &Window) -> usize {
-        let room = self.icon_room(f32::from(window.viewport_size().width));
+        let room = self.icon_room(self.view_width(window));
         self.icon_options().lanes(room)
     }
 
@@ -220,7 +259,7 @@ impl FinderDemo {
             return self.fits(window);
         }
         let options = self.icon_options();
-        let now = f32::from(window.viewport_size().width);
+        let now = self.view_width(window);
         let first = self.icon_room(self.icons.first_width(now));
         self.icons.hold(options.lanes(first), options)
     }

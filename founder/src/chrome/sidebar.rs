@@ -779,11 +779,20 @@ impl FinderDemo {
         }
     }
 
+    /// Asks the next frame to highlight the shown location again.
     pub(crate) fn sidebar_follow(&self) {
+        self.sidebar_shown.set(None);
+    }
+
+    /// Highlights `target`, the active pane's location, when it changed.
+    pub(crate) fn sidebar_follow_to(&self, target: &'static str) {
+        if self.sidebar_shown.get() == Some(target) {
+            return;
+        }
+        self.sidebar_shown.set(Some(target));
         let Some(sidebar) = &self.sidebar else {
             return;
         };
-        let target = self.target();
         let shown = self
             .sidebar_groups
             .iter()
@@ -792,6 +801,27 @@ impl FinderDemo {
                 !self.closed_sections.contains(&group.id) && rows.contains(&target)
             });
         sidebar.set_selected(shown.then_some(target));
+    }
+
+    /// Shows what a sidebar row names in this pane.
+    pub(crate) fn sidebar_picked(
+        &mut self,
+        id: &Option<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match id.as_deref() {
+            Some(path)
+                if path.starts_with('/')
+                    || crate::locations::is_location(path)
+                    || crate::remote::is_remote(path) =>
+            {
+                self.go(intern(path), window, cx)
+            }
+            Some(tag) if tag.starts_with("tag:") => self.show_tag(intern(tag), window, cx),
+            Some(crate::search::RECENTS) => self.show_tag(crate::search::RECENTS, window, cx),
+            _ => {}
+        }
     }
 
     fn section_toggled(&mut self, toggled: &SidebarExpand) {
@@ -840,18 +870,18 @@ impl FinderDemo {
             },
         );
         sidebar.on_select(cx.listener(|this, id: &Option<SharedString>, window, cx| {
-            match id.as_deref() {
-                Some(path)
-                    if path.starts_with('/')
-                        || crate::locations::is_location(path)
-                        || crate::remote::is_remote(path) =>
-                {
-                    this.go(intern(path), window, cx)
+            // On a split window the pane used last takes the sidebar's pick.
+            if let Some(peer) = this.peer.clone().filter(|_| this.peer_active) {
+                peer.update(cx, |peer, cx| peer.sidebar_picked(id, window, cx));
+                if let Some(sidebar) = &this.sidebar {
+                    sidebar.focus_content();
                 }
-                Some(tag) if tag.starts_with("tag:") => this.show_tag(intern(tag), window, cx),
-                Some(crate::search::RECENTS) => this.show_tag(crate::search::RECENTS, window, cx),
-                _ => {}
+                let focus = peer.read(cx).focus.clone();
+                window.focus(&focus, cx);
+                cx.notify();
+                return;
             }
+            this.sidebar_picked(id, window, cx);
             if let Some(sidebar) = &this.sidebar {
                 sidebar.focus_content();
             }

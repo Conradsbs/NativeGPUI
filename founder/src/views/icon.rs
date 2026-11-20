@@ -558,6 +558,18 @@ impl Grid {
         }
     }
 
+    /// Lays the icons out again for the width they now have: a split pane
+    /// opening or closing changes it for good, unlike a window resize.
+    pub(crate) fn refit(&mut self) {
+        // Only this visit's automatic places go; ones the user set stay.
+        if let Some(places) = &mut self.places {
+            places.placed.clear();
+        }
+        self.kept.set(None);
+        self.sized = true;
+        self.moved += 1;
+    }
+
     pub(crate) fn first_width(&self, now: f32) -> f32 {
         if self.sized { now } else { crate::WINDOW_W }
     }
@@ -1074,7 +1086,7 @@ impl FinderDemo {
             Arc::default()
         };
         let lanes = self.columns(window);
-        let room = self.icon_room(f32::from(window.viewport_size().width));
+        let room = self.icon_room(self.view_width(window));
         let options = self.icon_options();
         let paint = self.icon_paint();
         let scale = self.scale;

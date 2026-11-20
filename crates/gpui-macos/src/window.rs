@@ -846,10 +846,15 @@ impl MacWindowState {
         }
         self.stop_display_link();
         unsafe {
-            if !self
-                .native_window
-                .occlusionState()
-                .contains(NSWindowOcclusionState::NSWindowOcclusionStateVisible)
+            // A window that just became key (a tab switched to) is on screen
+            // before AppKit's occlusion state says so, which can take over a
+            // second: waiting for it froze the window that long.
+            let shown: bool = msg_send![self.native_window, isKeyWindow];
+            if !shown
+                && !self
+                    .native_window
+                    .occlusionState()
+                    .contains(NSWindowOcclusionState::NSWindowOcclusionStateVisible)
             {
                 return;
             }

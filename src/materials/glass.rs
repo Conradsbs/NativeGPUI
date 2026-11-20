@@ -55,8 +55,31 @@ pub fn glass(id: impl Into<ElementId>) -> Glass {
         corner_radius: None,
         tint: None,
         clear: false,
+        tab_bar: None,
         #[cfg(feature = "private-api")]
         private: Private::default(),
+    }
+}
+
+/// A part of AppKit's own window tab bar. On macOS 27 it is rebuilt from the
+/// bar's own layers (see `tab_bar`): the track is no glass there and the
+/// selected tab's glass sits on a darkening matrix. Earlier systems keep this
+/// glass's own settings, which match their bar.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TabBarPart {
+    /// The track; used with [`Glass::child`] for the tabs inside it.
+    Track,
+    /// The selected tab: this glass on the bar's lowering layer.
+    Selection,
+}
+
+fn fill_bounds(view: &NSView, size: Size<Pixels>) {
+    let frame = to_rect(Bounds {
+        origin: point(px(0.), px(0.)),
+        size,
+    });
+    if !rects_equal(view.frame(), frame) {
+        view.setFrame(frame);
     }
 }
 
@@ -66,11 +89,26 @@ pub struct Glass {
     corner_radius: Option<Pixels>,
     tint: Option<Hsla>,
     clear: bool,
+    tab_bar: Option<TabBarPart>,
     #[cfg(feature = "private-api")]
     private: Private,
 }
 
 impl Glass {
+    /// Draws as the track of AppKit's window tab bar; put the tabs in it with
+    /// [`Glass::child`]. Before macOS 27 this glass's own settings are used.
+    pub fn tab_bar_track(mut self) -> Self {
+        self.tab_bar = Some(TabBarPart::Track);
+        self
+    }
+
+    /// Draws as the selected tab of AppKit's window tab bar: this glass on
+    /// the bar's lowering layer (macOS 27; the plain glass before).
+    pub fn tab_bar_selection(mut self) -> Self {
+        self.tab_bar = Some(TabBarPart::Selection);
+        self
+    }
+
     pub fn frosting_gpui(mut self) -> Self {
         self.layer = Layer::Above;
         self
@@ -101,19 +139,35 @@ impl Glass {
     }
 
     fn paint(&mut self, slot: Slot, _: &mut Window, _: &mut App) {
-        let container = OPEN.with(|open| {
-            open.borrow()
-                .last()
-                .map(|open| (open.content.clone(), open.layer))
-        });
-        let layer = container.as_ref().map_or(self.layer, |&(_, layer)| layer);
-        let parent = container.as_ref().map(|(content, _)| &**content);
+        let (layer, parent) = open_parent(self.layer);
+        #[cfg(feature = "private-api")]
+        if self.tab_bar == Some(TabBarPart::Selection) && super::tab_bar::wanted() {
+            let view = slot.host.place_in(slot.key, layer, parent.as_deref(), slot.bounds, slot.mask, |mtm, _| {
+                let glass = NSGlassEffectView::new(mtm);
+                super::tab_bar::new_selection(mtm, &glass)
+            });
+            let frame = to_rect(Bounds { origin: point(px(0.), px(0.)), size: slot.bounds.size });
+            let radius = self.corner_radius.map_or(0., |radius| radius.to_f64());
+            super::tab_bar::refresh_selection(&view, frame, radius);
+            if let Some(glass) = view
+                .subviews()
+                .lastObject()
+                .and_then(|glass| glass.downcast::<NSGlassEffectView>().ok())
+            {
+                fill_bounds(&glass, slot.bounds.size);
+                self.configure(&glass);
+            }
+            return;
+        }
         let view = slot
             .host
-            .place_in(slot.key, layer, parent, slot.bounds, slot.mask, |mtm, _| {
+            .place_in(slot.key, layer, parent.as_deref(), slot.bounds, slot.mask, |mtm, _| {
                 NSGlassEffectView::new(mtm)
             });
+        self.configure(&view);
+    }
 
+    fn configure(&self, view: &NSGlassEffectView) {
         #[cfg(not(feature = "private-api"))]
         {
             let style = glass_style(self.clear);
@@ -122,7 +176,7 @@ impl Glass {
             }
         }
         #[cfg(feature = "private-api")]
-        self.private.apply(&view, self.clear);
+        self.private.apply(view, self.clear);
         if let Some(radius) = self.corner_radius {
             let radius = radius.to_f64();
             if view.cornerRadius() != radius {
@@ -134,9 +188,177 @@ impl Glass {
             view.setTintColor(tint.as_deref());
         }
     }
+
+    /// Draws `child` inside this glass's own content, the way AppKit nests
+    /// glass in glass (a tab bar's tabs sit in its track's content). A glass
+    /// merely stacked over another renders differently: on macOS 27 it
+    /// samples the glass below and comes out far brighter.
+    pub fn child(self, child: impl IntoElement) -> NestedGlass {
+        NestedGlass {
+            glass: self,
+            children: vec![child.into_any_element()],
+        }
+    }
+}
+
+/// Where a glass goes: inside the innermost open glass container or nested
+/// glass, else straight into its layer.
+fn open_parent(layer: Layer) -> (Layer, Option<Retained<NSView>>) {
+    OPEN.with(|open| {
+        open.borrow()
+            .last()
+            .map_or((layer, None), |open| (open.layer, Some(open.content.clone())))
+    })
 }
 
 hosted_element!(Glass);
+
+/// A glass with elements drawn inside its content view; see [`Glass::child`].
+pub struct NestedGlass {
+    glass: Glass,
+    children: Vec<AnyElement>,
+}
+
+impl NestedGlass {
+    pub fn child(mut self, child: impl IntoElement) -> Self {
+        self.children.push(child.into_any_element());
+        self
+    }
+}
+
+impl Element for NestedGlass {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.glass.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let children: Vec<LayoutId> = self
+            .children
+            .iter_mut()
+            .map(|child| child.request_layout(window, cx))
+            .collect();
+        (window.request_layout(full_size(), children, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        for child in &mut self.children {
+            child.prepaint(window, cx);
+        }
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let key = element_key(id);
+        let host = NativeHost::get(window, cx);
+        let (layer, parent) = open_parent(self.glass.layer);
+        let mask = window.content_mask().bounds;
+        #[cfg(feature = "private-api")]
+        if self.glass.tab_bar == Some(TabBarPart::Track) && super::tab_bar::wanted() {
+            let view = host.place_in(key, layer, parent.as_deref(), bounds, mask, |mtm, _| {
+                let content = Container::new(mtm, NSRect::ZERO, false);
+                content.addSubview(&Container::new(mtm, NSRect::ZERO, false));
+                super::tab_bar::new_track(mtm, &content)
+            });
+            let frame = to_rect(Bounds { origin: point(px(0.), px(0.)), size: bounds.size });
+            super::tab_bar::refresh_track(&view, frame);
+            if let Some(content) = view.subviews().lastObject() {
+                fill_bounds(&content, bounds.size);
+                self.paint_stage(&content, bounds, layer, window, cx);
+            }
+            return;
+        }
+        let view = host.place_in(key, layer, parent.as_deref(), bounds, mask, |mtm, _| {
+            let view = NSGlassEffectView::new(mtm);
+            let content = Container::new(mtm, NSRect::ZERO, false);
+            content.autoresize();
+            // Children are placed in window coordinates: a stage exactly the
+            // glass's size whose bounds start at the glass's window position.
+            // (Never window-sized: on macOS 27 the glass lenses its content,
+            // and a big content layer costs a big offscreen pass every frame.)
+            content.addSubview(&Container::new(mtm, NSRect::ZERO, false));
+            view.setContentView(Some(content.as_ref()));
+            view
+        });
+        self.glass.configure(&view);
+        if let Some(content) = view.contentView() {
+            self.paint_stage(&content, bounds, layer, window, cx);
+        }
+    }
+}
+
+impl NestedGlass {
+    /// Paints the children into the stage that `content`'s first subview is.
+    fn paint_stage(
+        &mut self,
+        content: &NSView,
+        bounds: Bounds<Pixels>,
+        layer: Layer,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(stage) = content.subviews().firstObject() else {
+            return;
+        };
+        let frame = to_rect(Bounds {
+            origin: point(px(0.), px(0.)),
+            size: bounds.size,
+        });
+        if !rects_equal(stage.frame(), frame) {
+            stage.setFrame(frame);
+        }
+        let origin = to_rect(bounds).origin;
+        if stage.bounds().origin != origin {
+            stage.setBoundsOrigin(origin);
+        }
+        let depth = OPEN.with(|open| {
+            let mut open = open.borrow_mut();
+            let depth = open.len();
+            open.push(OpenContainer { content: stage, layer });
+            depth
+        });
+        for child in &mut self.children {
+            child.paint(window, cx);
+        }
+        OPEN.with(|open| open.borrow_mut().truncate(depth));
+    }
+}
+
+impl IntoElement for NestedGlass {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
 
 #[cfg(feature = "private-api")]
 impl Glass {
@@ -164,6 +386,13 @@ impl Glass {
 
     pub fn scrim(mut self, scrim: bool) -> Self {
         self.private.scrim = scrim;
+        self
+    }
+
+    /// Sets the raw `_contentLensing` state, to match a system control that
+    /// uses one `content_lensing` can't express (AppKit's tab bar uses 1).
+    pub fn content_lensing_state(mut self, state: isize) -> Self {
+        self.private.lensing_state = Some(state);
         self
     }
 

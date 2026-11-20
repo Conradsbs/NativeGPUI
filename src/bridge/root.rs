@@ -145,6 +145,7 @@ impl NativeRoot {
                 focus_gpui(window);
             }
         });
+        crate::chrome::window_chrome::no_traffic_lights(window);
         self.child.paint(window, cx);
         NativeHost::get(window, cx).commit();
     }

@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use finder_fs::queue::{self, Journal, Queue};
 use finder_fs::watch::Watcher;
 use gpui::{
-    Bounds, Context, Entity, FocusHandle, Pixels, RenderImage, ScrollHandle, SharedString, Size,
-    UniformListScrollHandle, WindowHandle,
+    App, AppContext, Bounds, Context, Entity, FocusHandle, Pixels, RenderImage, ScrollHandle,
+    SharedString, Size, UniformListScrollHandle, WeakEntity, Window, WindowHandle,
 };
 use native_gpui::sidebar::NativeSidebar;
 use objc2::rc::Retained;
@@ -41,7 +41,14 @@ pub(crate) const LIST_CONTEXT: &str = "FinderList";
 
 const SIDEBAR_POLL: Duration = Duration::from_millis(100);
 
+/// The next FinderDemo built starts from `seed`'s listing of its folder.
+pub(crate) fn seed_next(seed: Option<Folders>) {
+    SEED.set(seed);
+}
+
 thread_local! {
+    /// A listing the next new FinderDemo starts from (see `new_seeded`).
+    static SEED: RefCell<Option<Folders>> = const { RefCell::new(None) };
     pub(crate) static EARLY_SIDEBAR: RefCell<Option<Receiver<Vec<sidebar::Group>>>> =
         const { RefCell::new(None) };
 }
@@ -117,6 +124,7 @@ pub(crate) struct FinderDemo {
     pub(crate) pane_h: f32,
     pub(crate) list_span: f32,
     pub(crate) path_bar_shown: bool,
+    pub(crate) pathname_bar_shown: bool,
     pub(crate) crumb_drop: Option<usize>,
     pub(crate) status_bar_shown: bool,
     pub(crate) browse_view: usize,
@@ -175,6 +183,30 @@ pub(crate) struct FinderDemo {
     pub(crate) remote_jobs: crate::remote::Jobs,
     pub(crate) weighing: HashMap<&'static str, gpui::Task<()>>,
     pub(crate) shown_hero: Cell<Option<f32>>,
+    /// The second list a split window hosts; `None` single-pane.
+    pub(crate) peer: Option<Entity<FinderDemo>>,
+    /// The peer's share of the list row, only set on the primary pane.
+    pub(crate) peer_frac: f32,
+    /// Renders a split window's right side instead of a whole window.
+    pub(crate) in_pane: bool,
+    /// The pane's window-owning primary, for closing the split from inside it.
+    pub(crate) above: Option<WeakEntity<FinderDemo>>,
+    /// The split's right pane was used last: the window's toolbar, title,
+    /// sidebar and bottom bars act on it until the left one is clicked.
+    pub(crate) peer_active: bool,
+    /// The location the sidebar last highlighted; `None` asks for a refresh.
+    pub(crate) sidebar_shown: Cell<Option<&'static str>>,
+    /// A split pane's copy of the window's toolbar inset.
+    pub(crate) pane_top: Cell<Pixels>,
+    /// The split opening: when it began and the right pane's share it moves
+    /// from and to.
+    pub(crate) split_anim: Option<(Instant, f32, f32)>,
+    /// A split pane's width, from the window's last layout.
+    pub(crate) pane_room: Cell<f32>,
+    /// This side's tabs (the folders they show) and the one showing.
+    pub(crate) pane_tabs: Vec<crate::chrome::pane_tabs::PaneTab>,
+    pub(crate) pane_tab: usize,
+    pub(crate) tab_hover: Option<usize>,
 }
 
 impl FinderDemo {
@@ -283,6 +315,7 @@ impl FinderDemo {
             pane_h: 0.,
             list_span: f32::NAN,
             path_bar_shown: prefs::shows_path_bar(),
+            pathname_bar_shown: prefs::shows_pathname_bar(),
             crumb_drop: None,
             status_bar_shown: prefs::shows_status_bar(),
             browse_view,
@@ -347,14 +380,127 @@ impl FinderDemo {
             remote_jobs: crate::remote::Jobs::default(),
             weighing: HashMap::new(),
             shown_hero: Cell::new(None),
+            peer: None,
+            peer_frac: 0.5,
+            in_pane: false,
+            above: None,
+            peer_active: false,
+            sidebar_shown: Cell::new(None),
+            pane_top: Cell::new(Pixels::ZERO),
+            split_anim: None,
+            pane_room: Cell::new(0.),
+            pane_tabs: Vec::new(),
+            pane_tab: 0,
+            tab_hover: None,
         };
         this.set_order(this.view_sort(this.view));
         this.load_columns();
+        if let Some(from) = SEED.take() {
+            this.folders.seed(start, &from);
+        }
         this.read_folder(start, cx);
         this.draw_crumbs(start, cx);
         cx.observe_self(|this, cx| this.faces.borrow_mut().touch(&this.selected, cx))
             .detach();
         this
+    }
+
+    /// The second list when it owns the window's keyboard focus.
+    pub(crate) fn peer_focused(&self, window: &Window, cx: &App) -> Option<Entity<FinderDemo>> {
+        self.peer
+            .clone()
+            .filter(|peer| peer.read(cx).focus.is_focused(window))
+    }
+
+    /// The pane the window chrome should describe: the focused one, else the
+    /// last pane whose handlers the toolbar still carries.
+    pub(crate) fn active_pane(&self, window: &Window, cx: &App) -> Option<Entity<FinderDemo>> {
+        if self.focus.is_focused(window) {
+            return None;
+        }
+        if let Some(peer) = self.peer_focused(window, cx) {
+            return Some(peer);
+        }
+        self.peer.clone().filter(|_| self.peer_active)
+    }
+
+    /// Opens the split's second list beside this one, or closes whichever side
+    /// asked: the pane closes through its `above`, the primary clears `peer`.
+    pub(crate) fn toggle_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.in_pane {
+            if let Some(host) = self.above.as_ref().and_then(WeakEntity::upgrade) {
+                host.update(cx, |host, cx| {
+                    host.peer = None;
+                    host.peer_active = false;
+                    host.icons.refit();
+                    window.focus(&host.focus, cx);
+                    cx.notify();
+                });
+            }
+            return;
+        }
+        if self.peer.is_some() {
+            self.peer = None;
+            self.peer_active = false;
+            self.icons.refit();
+            window.focus(&self.focus, cx);
+        } else {
+            crate::latency::begin("split");
+            let start = self.here();
+            let host = cx.entity().downgrade();
+            let seed = self.listing_of(start);
+            self.peer = Some(cx.new(|cx| {
+                let mut pane = FinderDemo::new_seeded(start, seed, cx);
+                pane.in_pane = true;
+                pane.icons.refit();
+                // Its columns fit its own half on its first layout.
+                pane.list_span = f32::NAN;
+                pane.above = Some(host);
+                pane
+            }));
+            // Opened from the menu or its shortcut the split is there at once;
+            // only a dropped tab slides in (`attach_split` animates it).
+            self.peer_frac = 0.5;
+            self.split_anim = None;
+            self.icons.refit();
+        }
+        cx.notify();
+    }
+
+    /// A new FinderDemo at `start` that shows `seed`'s listing of it from its
+    /// first frame (a split pane or tab opened on a folder already read).
+    pub(crate) fn new_seeded(start: &'static str, seed: Option<Folders>, cx: &mut Context<Self>) -> Self {
+        seed_next(seed);
+        let this = Self::new(start, cx);
+        seed_next(None);
+        this
+    }
+
+    /// This window's listing of `id`, if read, to seed another view with.
+    pub(crate) fn listing_of(&self, id: &'static str) -> Option<Folders> {
+        let mut seed = Folders::default();
+        seed.seed(id, &self.folders);
+        seed.has(id).then_some(seed)
+    }
+
+    /// Starts showing `id`'s listing from `from` now, the read refreshing it.
+    pub(crate) fn seed_from(&mut self, id: &'static str, from: &Folders) {
+        self.folders.seed(id, from);
+    }
+
+    /// Opens the split by sliding the divider from `from` (the right pane's
+    /// share: 0 grows it in from the right, 1 grows the left one in) to the
+    /// middle.
+    pub(crate) fn open_split_from(&mut self, from: f32) {
+        self.peer_frac = from;
+        self.split_anim = Some((Instant::now(), from, 0.5));
+        self.icons.refit();
+    }
+
+    /// The right pane's share once any opening animation settles: the panes
+    /// lay out for it from the start, so nothing moves when it ends.
+    pub(crate) fn split_target(&self) -> f32 {
+        self.split_anim.map_or(self.peer_frac, |(_, _, to)| to)
     }
 
     pub(crate) fn order(&self) -> Order {

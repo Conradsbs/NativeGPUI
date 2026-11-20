@@ -125,8 +125,10 @@ actions!(
         ToggleDefaultBrowser,
         ToggleHidden,
         TogglePathBar,
+        TogglePathnameBar,
         TogglePreview,
         ToggleSidebar,
+        ToggleSplit,
         ToggleStatusBar,
         Trash,
         DeleteImmediately,
@@ -185,8 +187,10 @@ struct Mirror {
     busy: bool,
     preview: bool,
     path_bar: bool,
+    pathname_bar: bool,
     status_bar: bool,
     options: bool,
+    split: bool,
 }
 
 #[derive(Default)]
@@ -226,8 +230,10 @@ thread_local! {
             busy: false,
             preview: false,
             path_bar: false,
+            pathname_bar: false,
             status_bar: false,
             options: false,
+            split: false,
         })
     };
     // The front window's; WORKED caches whichever window's toolbar asked last.
@@ -331,8 +337,10 @@ pub(crate) fn remember(demo: &FinderDemo, cx: &App) {
         busy: !demo.jobs.is_empty(),
         preview: demo.preview && !demo.preview_stray(),
         path_bar: demo.path_bar_shown,
+        pathname_bar: demo.pathname_bar_shown,
         status_bar: demo.status_bar_shown,
         options: crate::options::shown(cx),
+        split: demo.in_pane || demo.peer.is_some(),
     });
 }
 
@@ -555,7 +563,13 @@ fn titled(action: &dyn Action) -> Option<SharedString> {
             },
             _ if action.partial_eq(&TogglePreview) => flip(mirror.preview, "Preview"),
             _ if action.partial_eq(&TogglePathBar) => flip(mirror.path_bar, "Path Bar"),
+            _ if action.partial_eq(&TogglePathnameBar) => {
+                flip(mirror.pathname_bar, "Pathname Bar")
+            }
             _ if action.partial_eq(&ToggleStatusBar) => flip(mirror.status_bar, "Status Bar"),
+            _ if action.partial_eq(&ToggleSplit) => {
+                if mirror.split { "Close Split View" } else { "Split View" }.into()
+            }
             _ if action.partial_eq(&ShowInspector) => {
                 flip(crate::inspector::is_open(), "Inspector")
             }
@@ -574,6 +588,7 @@ fn cycle_windows(_: &CycleWindows, cx: &mut App) {
         .windows()
         .into_iter()
         .filter(|window| window.downcast::<FinderDemo>().is_some())
+        .filter(|window| !crate::spare::is_spare(*window))
         .collect();
     let Some(&first) = windows.first() else {
         return;
@@ -793,11 +808,13 @@ fn view_rows() -> Vec<MenuCommand> {
         MenuCommand::appkit("Show Tab Bar", c"toggleTabBar:").key("cmd-shift-t"),
         MenuCommand::appkit("Show All Tabs", c"toggleTabOverview:").key("cmd-shift-\\"),
         MenuCommand::separator(),
+        MenuCommand::new("Split View", ToggleSplit).key("cmd-alt-v"),
         MenuCommand::appkit("Show Sidebar", c"toggleSidebar:").key("cmd-ctrl-s"),
         MenuCommand::new("Show Preview", TogglePreview).key("cmd-shift-p"),
         MenuCommand::separator(),
         MenuCommand::appkit("Show Toolbar", c"toggleToolbarShown:").key("cmd-alt-t"),
         MenuCommand::new("Show Path Bar", TogglePathBar).key("cmd-alt-p"),
+        MenuCommand::new("Show Pathname Bar", TogglePathnameBar),
         MenuCommand::new("Show Status Bar", ToggleStatusBar).key("cmd-/"),
         MenuCommand::separator(),
         MenuCommand::appkit("Customize Toolbar…", c"runToolbarCustomizationPalette:"),
@@ -1150,8 +1167,14 @@ impl FinderDemo {
                 crate::prefs::set_shows_path_bar(this.path_bar_shown);
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &TogglePathnameBar, window, cx| {
+                this.toggle_pathname_bar(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &ToggleStatusBar, window, cx| {
                 this.toggle_status_bar(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSplit, window, cx| {
+                this.toggle_split(window, cx);
             }))
             .on_action(cx.listener(|this, _: &Up, window, cx| this.up(window, cx)))
             .on_action(cx.listener(|this, _: &UpInNewWindow, _, cx| {

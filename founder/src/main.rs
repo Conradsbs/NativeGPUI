@@ -9,8 +9,10 @@ mod customize;
 mod data;
 mod dock;
 mod dragdrop;
+mod drive;
 mod elastic;
 mod file_viewer;
+mod shared_selection;
 mod fit;
 mod fold;
 mod form;
@@ -49,6 +51,9 @@ mod signal;
 mod smart;
 mod sound;
 mod tag_editor;
+mod latency;
+mod spare;
+mod tab_split;
 mod tags;
 mod terms;
 mod thumbs;
@@ -90,7 +95,6 @@ fn main() {
         std::borrow::Cow::Borrowed(_) => None,
     });
     keep::skip_appkit_restore();
-    chrome::toolbar::concentric_corners();
     let application = gpui_platform::application();
     application.on_open_urls(file_viewer::arrived);
     file_viewer::take_open_documents();
@@ -149,6 +153,27 @@ fn main() {
         .detach();
         let restored = keep::reopen(cx);
         file_viewer::follow(restored, cx);
+        tab_split::follow(cx);
+        latency::watch_stalls();
+        spare::warm_input_source();
+        // A spare tab waits from the start, so the first ⌘T is instant too.
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(900)).await;
+            cx.update(|cx| {
+                let front = navigate::browser_windows(cx).into_iter().next();
+                let bounds = front.and_then(|front| {
+                    front.update(cx, |_, window, _| window.window_bounds()).ok()
+                });
+                if let Some(bounds) = bounds {
+                    spare::warm(menus::actions::new_window_target(), bounds, cx);
+                }
+            });
+            cx.background_executor().timer(std::time::Duration::from_millis(300)).await;
+            // Not inside an update: AppKit validates the items through the
+            // app, which must not be borrowed then.
+            spare::warm_menus();
+        })
+        .detach();
         keep::follow_quit(cx);
         reread_once_indexed(cx);
         thumbs::follow_thumbnails(cx);
@@ -193,12 +218,25 @@ pub(crate) fn open_finder_window(start: &'static str, cx: &mut App) -> WindowHan
     finder_window(start, bounds, true, true, cx)
 }
 
-fn open_finder_tab(
+pub(crate) fn open_finder_tab(
     start: &'static str,
     bounds: WindowBounds,
     cx: &mut App,
 ) -> WindowHandle<FinderDemo> {
     finder_window(start, bounds, false, false, cx)
+}
+
+/// A tab that shows `seed`'s listing of `start` from its first frame.
+pub(crate) fn open_finder_tab_seeded(
+    start: &'static str,
+    seed: Option<data::Folders>,
+    bounds: WindowBounds,
+    cx: &mut App,
+) -> WindowHandle<FinderDemo> {
+    app::seed_next(seed);
+    let tab = finder_window(start, bounds, false, false, cx);
+    app::seed_next(None);
+    tab
 }
 
 fn finder_window(
@@ -229,6 +267,7 @@ fn finder_window(
                 // The app-wide Edit menu names the undo of whichever window is in front.
                 cx.observe_window_activation(window, |this: &mut FinderDemo, window, cx| {
                     if window.is_window_active() {
+                        crate::latency::begin_switch();
                         this.reread_unwatched(cx);
                         cx.notify();
                         cx.background_executor()

@@ -14,7 +14,7 @@ use block2::{RcBlock, StackBlock};
 use gpui::{AnyWindowHandle, App, AsyncWindowContext, Global, Pixels, SharedString, Window, px};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
-use objc2::{ClassType, DefinedClass, MainThreadOnly, Message, define_class, msg_send};
+use objc2::{ClassType, DefinedClass, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSBezierPath, NSColor, NSControl, NSControlTextEditingDelegate,
     NSDragOperation, NSDraggingInfo, NSMenu, NSMenuDelegate, NSOutlineView,
@@ -28,9 +28,9 @@ use objc2_app_kit::{
     NSWindowStyleMask, NSWindowToolbarStyle,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSArray, NSIndexSet, NSInteger, NSKeyValueObservingOptions, NSNotification,
-    NSNotificationCenter, NSNumber, NSObject, NSObjectNSKeyValueObserverRegistration, NSPoint,
-    NSRect, NSSize, NSString, ns_string,
+    MainThreadMarker, NSArray, NSEdgeInsets, NSIndexSet, NSInteger, NSKeyValueObservingOptions,
+    NSNotification, NSNotificationCenter, NSNumber, NSObject,
+    NSObjectNSKeyValueObserverRegistration, NSPoint, NSRect, NSSize, NSString, ns_string,
 };
 use objc2_quartz_core::CAAutoresizingMask;
 
@@ -144,6 +144,11 @@ impl SidebarItem {
         self
     }
 }
+
+/// The design margin above the first sidebar row once the safe area's
+/// title-bar inset is replaced by a fixed one: the first section title then
+/// sits as far below the panel's top edge as the row icons sit from its side.
+const SIDEBAR_TOP_MARGIN: f64 = 13.;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
 pub enum PaneAlign {
@@ -385,7 +390,7 @@ fn raised<R>(depth: &Cell<u32>, change: impl FnOnce() -> R) -> R {
 }
 
 struct Views {
-    scroll: Retained<NSScrollView>,
+    scroll: Retained<SidebarScroll>,
     split: Retained<NSSplitViewController>,
     sidebar_item: Retained<NSSplitViewItem>,
     pane: Retained<ContentPane>,
@@ -707,6 +712,13 @@ impl NativeSidebar {
 
     pub fn is_collapsed(&self) -> bool {
         self.0.views.sidebar_item.isCollapsed()
+    }
+
+    /// Height of the window's bottom bars: keeps the last rows and the edge
+    /// rule above the strip they draw beneath the sidebar.
+    pub fn set_bar_inset(&self, height: Pixels) {
+        let scroll = &self.0.views.scroll;
+        let _: () = unsafe { msg_send![scroll, setBarInset: height.to_f64()] };
     }
 
     pub fn set_row_size(&self, size: SidebarRowSize) {
@@ -1184,11 +1196,16 @@ impl PaneShared {
         self.cx
             .borrow()
             .spawn(async move |cx| {
-                let _ = cx.update(|window, app| {
-                    app.set_global(metrics);
-                    window.bounds_changed(app);
-                });
-                draw_now(&gpui);
+                let alive = cx
+                    .update(|window, app| {
+                        app.set_global(metrics);
+                        window.bounds_changed(app);
+                    })
+                    .is_ok();
+                // A window closed meanwhile has freed what its layer would draw.
+                if alive {
+                    draw_now(&gpui);
+                }
             })
             .detach();
     }
@@ -1520,20 +1537,40 @@ fn build(window: &mut Window, cx: &mut App, options: SidebarOptions) -> NativeSi
 
     let scroll: Retained<SidebarScroll> =
         unsafe { msg_send![SidebarScroll::alloc(mtm), initWithFrame: strip] };
-    let scroll = Retained::into_super(scroll);
     scroll.setDocumentView(Some(&outline));
     scroll.setHasVerticalScroller(true);
     scroll.setDrawsBackground(false);
     scroll.setAutoresizingMask(
         NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
     );
+    // The safe area would push the first rows below the title bar; a small
+    // fixed inset leaves only a design margin under the window's edge.
+    scroll.setAutomaticallyAdjustsContentInsets(false);
+    scroll.setContentInsets(NSEdgeInsets {
+        top: SIDEBAR_TOP_MARGIN,
+        left: 0.,
+        bottom: 0.,
+        right: 0.,
+    });
+    // With the rows starting right under the window's edge, macOS 26's scroll
+    // pocket would fade the first ones as if they had scrolled under a bar.
+    if scroll.respondsToSelector(sel!(setAllowedPocketEdges:)) {
+        let _: () = unsafe { msg_send![&scroll, setAllowedPocketEdges: 0isize] };
+    }
 
     if options.edge_rule {
         let rule: Retained<EdgeRule> =
             unsafe { msg_send![EdgeRule::alloc(mtm), initWithFrame: NSRect::ZERO] };
         scroll.addSubview(&rule);
-        scroll.tile();
     }
+    // Covers the window's bottom bars under the sidebar so rows end above them.
+    let foot: Retained<BarFoot> =
+        unsafe { msg_send![BarFoot::alloc(mtm), initWithFrame: NSRect::ZERO] };
+    foot.setMaterial(RawMaterial::ContentBackground.appkit());
+    foot.setBlendingMode(NSVisualEffectBlendingMode::WithinWindow);
+    foot.setHidden(true);
+    scroll.addSubview(&foot);
+    let _: () = unsafe { msg_send![&scroll, tile] };
 
     let sidebar_vc = NSViewController::init(NSViewController::alloc(mtm));
     sidebar_vc.setView(&scroll);
@@ -1721,23 +1758,62 @@ define_class!(
 );
 
 define_class!(
+    /// The view that covers the window's bottom bars under the sidebar.
+    #[unsafe(super(NSVisualEffectView, NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "NGSidebarBarFoot"]
+    struct BarFoot;
+);
+
+define_class!(
     #[unsafe(super(NSScrollView, NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "NGSidebarScroll"]
+    #[ivars = Cell<f64>]
     struct SidebarScroll;
 
     impl SidebarScroll {
+        /// Height of the window's bottom bars: covers that strip so rows can't
+        /// reach it, and the edge rule stops at its top edge.
+        #[unsafe(method(setBarInset:))]
+        fn set_bar_inset(&self, inset: f64) {
+            if inset == self.ivars().get() {
+                return;
+            }
+            self.ivars().set(inset);
+            // Lets the last rows scroll clear of the covered strip.
+            let mut edges = self.contentInsets();
+            edges.bottom = inset;
+            self.setContentInsets(edges);
+            self.setNeedsLayout(true);
+        }
+
         // NSScrollView lays out only its own parts on a resize, never autoresizing an added subview.
         #[unsafe(method(tile))]
         fn tile(&self) {
             let _: () = unsafe { msg_send![super(self), tile] };
             let bounds = self.bounds();
+            let bar = self.ivars().get();
+            // The bars draw beneath the sidebar's bottom strip; which way is
+            // down depends on the view's flipping.
+            let (foot_y, rule_y) = if self.isFlipped() {
+                (bounds.size.height - bar, 0.)
+            } else {
+                (0., bar)
+            };
             for view in self.subviews() {
                 if view.isKindOfClass(EdgeRule::class()) {
                     view.setFrame(NSRect::new(
-                        NSPoint::new(bounds.size.width - 1., 0.),
-                        NSSize::new(1., bounds.size.height),
+                        NSPoint::new(bounds.size.width - 1., rule_y),
+                        NSSize::new(1., bounds.size.height - bar),
                     ));
+                }
+                if view.isKindOfClass(BarFoot::class()) {
+                    view.setFrame(NSRect::new(
+                        NSPoint::new(0., foot_y),
+                        NSSize::new(bounds.size.width, bar),
+                    ));
+                    view.setHidden(bar <= 0.);
                 }
             }
         }

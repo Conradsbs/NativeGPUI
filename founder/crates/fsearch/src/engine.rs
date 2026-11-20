@@ -329,6 +329,11 @@ impl Engine {
         self.s.live.read().unwrap().as_ref()?.totals(path.as_os_str().as_bytes())
     }
 
+    /// `totals` unless the index is being written right now: never waits.
+    pub fn try_totals(&self, path: &Path) -> Option<Totals> {
+        self.s.live.try_read().ok()?.as_ref()?.totals(path.as_os_str().as_bytes())
+    }
+
     pub fn folder_totals(&self, dir: &Path) -> Option<Vec<(PathBuf, Totals)>> {
         let found = self.s.live.read().unwrap().as_ref()?.folder_totals(dir.as_os_str().as_bytes())?;
         Some(found.into_iter().map(|(p, t)| (to_path(p), t)).collect())

@@ -1,6 +1,8 @@
 pub(crate) mod connect;
 pub(crate) mod criteria_bar;
 pub(crate) mod path_bar;
+pub(crate) mod pane_tabs;
+pub(crate) mod pathname;
 pub(crate) mod scope_bar;
 pub(crate) mod server_form;
 pub(crate) mod sheet;

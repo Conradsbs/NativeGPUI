@@ -65,8 +65,20 @@ pub(crate) fn loading() -> bool {
     engine().is_some_and(|engine| !engine.status().ready)
 }
 
+/// The index's totals for `path`. On the main thread it never waits for the
+/// index while it is being written (a split or tab opening asked for a
+/// folder's artwork and stalled up to a second): no answer then.
 pub(crate) fn totals(path: &Path) -> Option<Totals> {
-    engine()?.totals(path)
+    let engine = engine()?;
+    if on_main_thread() {
+        engine.try_totals(path)
+    } else {
+        engine.totals(path)
+    }
+}
+
+fn on_main_thread() -> bool {
+    objc2_foundation::MainThreadMarker::new().is_some()
 }
 
 pub(crate) fn hardlinks(path: &Path) -> Vec<PathBuf> {
@@ -74,14 +86,14 @@ pub(crate) fn hardlinks(path: &Path) -> Vec<PathBuf> {
 }
 
 pub(crate) fn facts(path: &Path) -> Facts {
-    let Some(engine) = engine() else {
+    if engine().is_none() {
         return (None, None);
-    };
-    if let Some(held) = engine.totals(path) {
+    }
+    if let Some(held) = totals(path) {
         return (Some(held.bytes), Some(held.visible as usize));
     }
     let real = std::fs::canonicalize(path).ok();
-    let held = real.and_then(|real| engine.totals(&real));
+    let held = real.and_then(|real| totals(&real));
     (held.map(|held| held.bytes), None)
 }
 

@@ -3,8 +3,8 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, Context, Div, MouseButton, Pixels, Render, Stateful, Window, div, prelude::*, px,
-    relative,
+    AnyElement, Context, Div, DragMoveEvent, MouseButton, Pixels, Render, Stateful, WeakEntity,
+    Window, div, prelude::*, px, relative,
 };
 use native_gpui::sidebar::SidebarMetrics;
 use native_gpui::{NativeScrollBars, native_root, native_rule, native_scroll_bars, tokens};
@@ -16,11 +16,11 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use crate::app::{FinderDemo, LIST_CONTEXT};
 use crate::chrome::path_bar::PATH_H;
 use crate::chrome::surface::{band_edge, toolbar_rule};
-use crate::dragdrop::RowDrag;
+use crate::dragdrop::{RowDrag, SplitDrag};
 use crate::elastic::stretching;
 use crate::menus::{self, ZoomIn, ZoomOut};
 use crate::palette::Palette;
-use crate::preview::LIST_MIN_W;
+use crate::preview::{LIST_MIN_W, RESIZE_EDGE};
 use crate::ui::axis_locked;
 use crate::view::{COLUMN_VIEW, GALLERY_VIEW, ICON_VIEW, LIST_VIEW, LIST_ZOOM_SECS};
 use crate::views::header::HEADER_H;
@@ -39,32 +39,63 @@ pub(crate) fn ns_view(window: &Window) -> Option<Retained<NSView>> {
     unsafe { Retained::retain(appkit.ns_view.as_ptr().cast::<NSView>()) }
 }
 
+/// Clickable width of the split view's divider.
+const SPLIT_HIT: f32 = 7.;
+/// How long a split takes to open.
+const SPLIT_SECS: f32 = 0.28;
+/// The line between a split window's two sides.
+const SPLIT_LINE: f32 = 1.;
+
 impl Render for FinderDemo {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    #[allow(refining_impl_trait)]
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        crate::latency::drawn(window, self.folders.get(self.here()).map_or(0, |folder| folder.rows.len()));
+        if self.in_pane {
+            return self.render_pane(window, cx);
+        }
         if self.sidebar.is_none() {
             self.install(window, cx);
         }
-        let rev = self.selected.rev();
-        if self.services_for != rev {
-            self.services_for = rev;
-            let files = self
-                .selected
-                .snapshot()
-                .iter()
-                .map(|key| key.to_string().into())
-                .collect();
-            native_gpui::services_selection(window, files);
+        let active = self.active_pane(window, cx);
+        // The focused pane alone reports its files; focus elsewhere keeps the last offer.
+        if self.focus.is_focused(window) {
+            let rev = self.selected.rev();
+            if self.services_for != rev {
+                self.services_for = rev;
+                let files = self
+                    .selected
+                    .snapshot()
+                    .iter()
+                    .map(|key| key.to_string().into())
+                    .collect();
+                native_gpui::services_selection(window, files);
+            }
+            if window.is_window_active() {
+                menus::remember(self, cx);
+            }
         }
-        if self.toolbar_for != Some(self.toolbar_state()) {
+        if active.is_none() && window.is_window_active() {
+            crate::shared_selection::report(self.here(), self.selected.rev(), || self.paths());
+        }
+        let state = match &active {
+            Some(peer) => peer.read(cx).toolbar_state(),
+            None => self.toolbar_state(),
+        };
+        if self.toolbar_for != Some(state) {
             self.install_toolbar(window, cx);
         }
-        if window.is_window_active() {
-            menus::remember(self, cx);
-        }
-        let title = self.title();
+        let shown = match &active {
+            Some(peer) => peer.read(cx).target(),
+            None => self.target(),
+        };
+        self.sidebar_follow_to(shown);
+        let title = match &active {
+            Some(peer) => peer.read(cx).title().into_owned(),
+            None => self.title().into_owned(),
+        };
         if self.titled != title {
             window.set_window_title(&title);
-            self.titled = title.into_owned();
+            self.titled = title;
         }
         if self.host.is_none() {
             self.host = ns_window(window);
@@ -102,8 +133,36 @@ impl Render for FinderDemo {
 
         let airdrop = self.airdrop_shown();
         crate::icons::draw_wanted(&cx.entity(), cx);
-        let path_bar = (self.path_bar_shown && !airdrop).then(|| self.path_bar(&palette, cx));
-        let status_bar = self.status_bar_shown.then(|| self.status_bar(cx));
+        let split = self.peer.is_some();
+        let path_bar = (self.path_bar_shown && !airdrop && !split).then(|| self.path_bar(&palette, cx));
+        // A split window is one view: one path, pathname and status bar for
+        // it, all describing the pane used last.
+        let shared_path_bar = (self.path_bar_shown && split).then(|| match &active {
+            Some(peer) => peer.update(cx, |peer, cx| {
+                let palette = Palette::new(peer.list_focused);
+                (!peer.airdrop_shown()).then(|| peer.path_bar(&palette, cx))
+            }),
+            None => (!airdrop).then(|| self.path_bar(&palette, cx)),
+        }).flatten();
+        // Like Finder's, they sit beside the sidebar, never beneath its glass.
+        let bar_inset = metrics.left;
+        let bar_width = window.viewport_size().width - metrics.right - bar_inset;
+        let status_bar = if self.status_bar_shown {
+            Some(match &active {
+                Some(peer) => peer.update(cx, |peer, cx| peer.status_bar(bar_width, cx)),
+                None => self.status_bar(bar_width, cx),
+            })
+        } else {
+            None
+        };
+        let pathname_bar = if self.pathname_bar_shown {
+            Some(match &active {
+                Some(peer) => peer.update(cx, |peer, cx| peer.pathname_bar(cx)),
+                None => self.pathname_bar(cx),
+            })
+        } else {
+            None
+        };
         let list_view = self.view == LIST_VIEW && !airdrop;
         let body = match self.view {
             _ if airdrop => self.airdrop_body(cx),
@@ -122,68 +181,191 @@ impl Render for FinderDemo {
             .map(|name| self.save_sheet(name, cx));
         self.pump(window, cx);
         self.sync_quick_look(window, cx);
-        let root =
-            native_root(
-                div()
-                    .size_full()
-                    .relative()
-                    .font_family(family)
-                    .text_size(tokens::system_font_size())
-                    .on_modifiers_changed(cx.listener(|_, _, _, cx| cx.notify()))
-                    .flex()
-                    .flex_col()
-                    .pr(metrics.right)
-                    .pb(metrics.bottom)
-                    .child(
-                        div()
-                            .track_focus(&self.focus)
-                            .key_context(LIST_CONTEXT)
-                            .on_action(cx.listener(Self::select_all))
-                            .on_action(cx.listener(Self::copy_names))
-                            .on_action(cx.listener(Self::back))
-                            .on_action(cx.listener(Self::forward))
-                            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom(true, cx)))
-                            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.zoom(false, cx)))
-                            .map(|element| self.menu_bar_actions(element, cx))
-                            .map(|element| self.wire_undo_redo(element, cx))
-                            .on_key_down(cx.listener(Self::on_key))
-                            .capture_any_mouse_down(cx.listener(
-                                |this, event: &gpui::MouseDownEvent, _, _| {
-                                    this.pressed_at = event.position;
-                                },
-                            ))
-                            .on_drag_move(cx.listener(Self::hand_off_drag::<RowDrag>))
-                            .on_drag_move(cx.listener(Self::hand_off_drag::<TileDrag>))
-                            .on_drop(cx.listener(Self::files_dropped))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    // The sidebar is an NSView; bare keys only reach on_key from GPUI's.
-                                    native_gpui::focus_gpui(window);
-                                    window.focus(&this.focus, cx);
-                                }),
-                            )
-                            .size_full()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .flex()
-                                    .when(self.view != ICON_VIEW, |row| row.overflow_hidden())
-                                    .when(!list_view, |row| row.pl(metrics.left))
-                                    .child(self.list_column(
-                                        body, headers, path_bar, &palette, metrics, cx,
-                                    )),
-                            )
-                            .children(
-                                status_bar.map(|bar| div().flex_none().pl(metrics.left).child(bar)),
-                            )
-                            .children(save_sheet),
-                    ),
-            );
+        if let Some((began, from, to)) = self.split_anim {
+            let t = (began.elapsed().as_secs_f32() / SPLIT_SECS).min(1.);
+            let eased = 1. - (1. - t).powi(3);
+            self.peer_frac = from + (to - from) * eased;
+            if t >= 1. {
+                self.split_anim = None;
+            } else {
+                window.request_animation_frame();
+            }
+        }
+        // The drop preview for a dragged tab covers the list exactly.
+        let viewport = window.viewport_size();
+        let mut under = f32::from(metrics.bottom);
+        if self.path_bar_shown && !airdrop {
+            under += PATH_H;
+        }
+        if self.pathname_bar_shown {
+            under += crate::chrome::pathname::BAR_H;
+        }
+        if self.status_bar_shown {
+            under += crate::chrome::status_bar::BAR_H;
+        }
+        crate::tab_split::publish(
+            window,
+            crate::tab_split::ListArea {
+                left: f64::from(f32::from(metrics.left)),
+                top: f64::from(f32::from(metrics.top)),
+                right: f64::from(f32::from(viewport.width - metrics.right)),
+                bottom: f64::from(under),
+                height: f64::from(f32::from(viewport.height)),
+            },
+        );
+        let peer = self.peer.clone();
+        let strip = self.tab_strip_shown().then(|| {
+            let inner = f32::from(viewport.width - metrics.left - metrics.right);
+            let share = if peer.is_some() { 1. - self.peer_frac } else { 1. };
+            (
+                list_view,
+                self.tab_strip(inner * share, cx),
+            )
+        });
+        let strip_top = metrics.top - px(crate::chrome::pane_tabs::STRIP_H);
+        let split_inner = f32::from(viewport.width - metrics.left - metrics.right);
+        // One toolbar edge across both panes: AppKit gives its pocket to one
+        // scroll view, so two would meet in a hard line at the divider. It
+        // comes first so the panes' headers and tabs stay above it.
+        let shared_band = peer.is_some().then(|| {
+            let header = if list_view { HEADER_H } else { 0. };
+            // AppKit sizes the edge to the toolbar plus this; the tab strip
+            // under the toolbar belongs to the band too, or the band ends at it.
+            let scope = self.scope_h();
+            let strip = self.tab_strip_h();
+            div()
+                .absolute()
+                .top_0()
+                .left(if list_view { px(0.) } else { metrics.left })
+                .w(viewport.width - metrics.right - if list_view { px(0.) } else { metrics.left })
+                .h(viewport.height)
+                .child(band_edge(
+                    cx.entity_id().as_u64(),
+                    metrics.top + px(scope + header),
+                    px(strip + scope + header),
+                    px(0.),
+                    false,
+                ))
+        });
+        // One hairline under both sides' tabs, unbroken at the divider.
+        let shared_rule = (peer.is_some()
+            && matches!(self.view, LIST_VIEW | COLUMN_VIEW)
+            && !self.airdrop_shown())
+        .then(|| {
+            div()
+                .absolute()
+                .top(metrics.top)
+                .left(metrics.left)
+                .w(viewport.width - metrics.left - metrics.right)
+                .h(px(0.5))
+                .child(native_rule("ng.finder.split.rule"))
+        });
+        let strip_left = metrics.left;
+        let list = self.list_column(body, headers, path_bar, &palette, metrics, cx);
+        let root = native_root(
+            div()
+                .size_full()
+                .relative()
+                .font_family(family)
+                .text_size(tokens::system_font_size())
+                .on_modifiers_changed(cx.listener(|_, _, _, cx| cx.notify()))
+                .flex()
+                .flex_col()
+                .pr(metrics.right)
+                .pb(metrics.bottom)
+                .children(shared_band)
+                .child(
+                    div()
+                        .track_focus(&self.focus)
+                        .key_context(LIST_CONTEXT)
+                        .on_action(cx.listener(Self::select_all))
+                        .on_action(cx.listener(Self::copy_names))
+                        .on_action(cx.listener(Self::back))
+                        .on_action(cx.listener(Self::forward))
+                        .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom(true, cx)))
+                        .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.zoom(false, cx)))
+                        .map(|element| self.menu_bar_actions(element, cx))
+                        .map(|element| self.wire_undo_redo(element, cx))
+                        .on_key_down(cx.listener(Self::on_key))
+                        .capture_any_mouse_down(cx.listener(
+                            |this, event: &gpui::MouseDownEvent, _, _| {
+                                this.pressed_at = event.position;
+                            },
+                        ))
+                        .on_drag_move(cx.listener(Self::hand_off_drag::<RowDrag>))
+                        .on_drag_move(cx.listener(Self::hand_off_drag::<TileDrag>))
+                        .on_drop(cx.listener(Self::files_dropped))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                // The sidebar is an NSView; bare keys only reach on_key from GPUI's.
+                                native_gpui::focus_gpui(window);
+                                window.focus(&this.focus, cx);
+                                this.peer_active = false;
+                            }),
+                        )
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .when(self.view != ICON_VIEW, |row| row.overflow_hidden())
+                                .when(!list_view, |row| row.pl(metrics.left))
+                                .on_drag_move(cx.listener(Self::split_drag_moved))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .h_full()
+                                        .flex()
+                                        .flex_col()
+                                        // Split, the left pane ends at the divider.
+                                        .when(peer.is_some(), |pane| pane.overflow_hidden())
+                                        .relative()
+                                        .child(div().flex_1().flex().child(list))
+                                        .children(strip.map(|(under_sidebar, strip)| {
+                                            div()
+                                                .absolute()
+                                                .top(strip_top)
+                                                .left(if under_sidebar { strip_left } else { px(0.) })
+                                                .child(strip)
+                                        })),
+                                )
+                                .children(peer.map(|peer| {
+                                    div()
+                                        .id("ng.finder.pane")
+                                        // A share of the list's own width: list
+                                        // view's row also runs under the sidebar.
+                                        .w(px(split_inner * self.peer_frac))
+                                        .h_full()
+                                        .overflow_hidden()
+                                        .flex()
+                                        .child(self.split_divider(metrics.top))
+                                        .child(div().flex_1().h_full().child(peer))
+                                })),
+                        )
+                        .children(save_sheet),
+                )
+                .children(shared_rule)
+                .children(
+                    shared_path_bar
+                        .into_iter()
+                        .chain(pathname_bar)
+                        .chain(status_bar)
+                        .map(|bar| div().flex_none().pl(bar_inset).child(bar)),
+                ),
+        );
         trace_frame(self, began);
-        root
+        root.into_any_element()
+    }
+}
+
+struct SplitGhost;
+
+impl Render for SplitGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().w(px(2.)).h_full()
     }
 }
 
@@ -343,15 +525,23 @@ impl FinderDemo {
                 )
             })
             // A Layer::Above view blurs only what is painted before it: the rows and the header.
-            .when(banded || soft || scope_h > 0., |column| {
+            // Split, one edge spans both panes from the window's root instead.
+            .when((banded || soft || scope_h > 0.) && !self.split_shown(), |column| {
                 let scrolled = if soft && icons {
                     -self.icons.scroll.offset().y
                 } else {
                     px(0.)
                 };
-                column.child(band_edge(top + header_h, px(scope_h) + header_h, scrolled, ruled))
+                column.child(band_edge(
+                    cx.entity_id().as_u64(),
+                    top + header_h,
+                    px(scope_h + self.tab_strip_h()) + header_h,
+                    scrolled,
+                    ruled,
+                ))
             })
-            .when(toolbar_ruled, |column| {
+            // Split, one rule spans both panes from the window's root instead.
+            .when(toolbar_ruled && !self.split_shown(), |column| {
                 column.child(
                     div()
                         .absolute()
@@ -422,6 +612,209 @@ impl FinderDemo {
                     .then(|| self.type_filter_pill(palette, bar + LIST_FOOT_GAP))
                     .flatten(),
             )
+            .into_any_element()
+    }
+
+    /// Draggable edge between the panes; the drag lands in `split_drag_moved`.
+    /// The line starts under the toolbar, which spans both panes.
+    /// An invisible grab strip: the panes' own edges divide them, no line.
+    fn split_divider(&self, top: Pixels) -> impl IntoElement {
+        // One clear line parts the two sides, from their tabs down to the
+        // bars at the bottom; the whole strip around it drags the split.
+        let strip_top = top - px(crate::chrome::pane_tabs::STRIP_H);
+        div()
+            .id("ng.finder.split.divider")
+            .relative()
+            .w(px(SPLIT_HIT))
+            .h_full()
+            .pt(top)
+            .flex_none()
+            .cursor_ew_resize()
+            .on_drag(SplitDrag, |_, _, _, cx| cx.new(|_| SplitGhost))
+            .child(
+                div()
+                    .absolute()
+                    .top(strip_top)
+                    .bottom_0()
+                    .left(px((SPLIT_HIT - SPLIT_LINE) / 2.))
+                    .w(px(SPLIT_LINE))
+                    .child(
+                        native_rule("ng.finder.split.line")
+                            .tint(tokens::system_color(tokens::SystemColor::Label).opacity(0.2)),
+                    ),
+            )
+    }
+
+    fn split_drag_moved(
+        &mut self,
+        event: &DragMoveEvent<SplitDrag>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The right pane's share of the list's width, which in list view
+        // doesn't include the strip under the sidebar that the row does.
+        let metrics = self.sidebar_metrics();
+        let inner = f32::from(self.viewport.width - metrics.left - metrics.right);
+        let right = f32::from(event.bounds.origin.x + event.bounds.size.width);
+        let frac = ((right - f32::from(event.event.position.x)) / inner).clamp(0.2, 0.8);
+        if frac != self.peer_frac {
+            self.peer_frac = frac;
+            cx.notify();
+        }
+    }
+
+    /// The split window's second list: same rows and chrome pieces, but no
+    /// sidebar, no `native_root` wrapper and no window-level bookkeeping.
+    fn render_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        crate::latency::drawn(window, self.folders.get(self.here()).map_or(0, |folder| folder.rows.len()));
+        self.scale = window.scale_factor();
+        self.viewport = window.viewport_size();
+        self.list_focused = self.focus.is_focused(window) && window.is_window_active();
+        if let Some(host) = self.above.as_ref().and_then(WeakEntity::upgrade) {
+            let host = host.read(cx);
+            let metrics = host.sidebar_metrics();
+            let inner = f32::from(self.viewport.width - metrics.left - metrics.right);
+            self.list_room = inner * host.split_target() - SPLIT_HIT;
+            self.pane_room.set(self.list_room);
+            self.pane_top.set(metrics.top);
+        }
+        self.pane_h = f32::from(self.viewport.height) - RESIZE_EDGE;
+        self.fit_name_column();
+        self.sync_stats(cx);
+        self.shown_hero.set(None);
+        self.spring_tick(window, cx);
+        if self.bands.tick() {
+            window.request_animation_frame();
+        }
+        if let Some((_, _, started)) = self.list_zoom {
+            if started.elapsed().as_secs_f32() >= LIST_ZOOM_SECS {
+                self.list_zoom = None;
+            } else {
+                window.request_animation_frame();
+            }
+        }
+        if self.focus.is_focused(window) {
+            let rev = self.selected.rev();
+            if self.services_for != rev {
+                self.services_for = rev;
+                let files = self
+                    .selected
+                    .snapshot()
+                    .iter()
+                    .map(|key| key.to_string().into())
+                    .collect();
+                native_gpui::services_selection(window, files);
+            }
+            if window.is_window_active() {
+                menus::remember(self, cx);
+            }
+        }
+        // This side is the one in use: focused, or the side used last.
+        let in_use = self.focus.is_focused(window)
+            || self.above.as_ref().and_then(WeakEntity::upgrade).is_some_and(|host| {
+                let host = host.read(cx);
+                host.peer_active && !host.focus.is_focused(window)
+            });
+        if in_use && window.is_window_active() {
+            crate::shared_selection::report(self.here(), self.selected.rev(), || self.paths());
+        }
+        self.pump(window, cx);
+        self.sync_quick_look(window, cx);
+        self.sync_preview_window(window, cx);
+
+        // The pane sits under the window's toolbar like the left one; the
+        // sidebar and bottom bars belong to the window, not to it.
+        let metrics = self.metrics();
+        let palette = Palette::new(self.list_focused);
+        let family = tokens::text_font_family(cx).unwrap_or_else(tokens::system_font_family);
+        let airdrop = self.airdrop_shown();
+        crate::icons::draw_wanted(&cx.entity(), cx);
+        let list_view = self.view == LIST_VIEW && !airdrop;
+        let body = match self.view {
+            _ if airdrop => self.airdrop_body(cx),
+            ICON_VIEW => self.icon_body(&palette, window, cx),
+            COLUMN_VIEW => self.column_body(&palette, window, cx),
+            GALLERY_VIEW => self.gallery_body(&palette, window, cx),
+            _ => self.list_body(&palette, cx),
+        };
+        let body = menus::backdrop("ng.finder.pane.background", cx.entity().downgrade(), body)
+            .into_any_element();
+        let headers = list_view.then(|| self.header_row(&palette, cx));
+        let save_sheet = self
+            .save_sheet
+            .as_deref()
+            .map(|name| self.save_sheet(name, cx));
+        let strip_top = self.pane_top.get();
+        let strip = self.tab_strip(self.pane_room.get(), cx);
+        div()
+            .size_full()
+            .relative()
+            .font_family(family)
+            .text_size(tokens::system_font_size())
+            .on_modifiers_changed(cx.listener(|_, _, _, cx| cx.notify()))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .track_focus(&self.focus)
+                    .key_context(LIST_CONTEXT)
+                    .on_action(cx.listener(Self::select_all))
+                    .on_action(cx.listener(Self::copy_names))
+                    .on_action(cx.listener(Self::back))
+                    .on_action(cx.listener(Self::forward))
+                    .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom(true, cx)))
+                    .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.zoom(false, cx)))
+                    .map(|element| self.menu_bar_actions(element, cx))
+                    .map(|element| self.wire_undo_redo(element, cx))
+                    .on_key_down(cx.listener(Self::on_key))
+                    .capture_any_mouse_down(cx.listener(
+                        |this, event: &gpui::MouseDownEvent, _, _| {
+                            this.pressed_at = event.position;
+                        },
+                    ))
+                    .on_drag_move(cx.listener(Self::hand_off_drag::<RowDrag>))
+                    .on_drag_move(cx.listener(Self::hand_off_drag::<TileDrag>))
+                    .on_drop(cx.listener(Self::files_dropped))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            native_gpui::focus_gpui(window);
+                            window.focus(&this.focus, cx);
+                            // The window's own handler would take the focus back.
+                            cx.stop_propagation();
+                            if let Some(host) = this.above.as_ref().and_then(WeakEntity::upgrade) {
+                                host.update(cx, |host, cx| {
+                                    if !host.peer_active {
+                                        host.peer_active = true;
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        }),
+                    )
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .when(self.view != ICON_VIEW, |row| row.overflow_hidden())
+                                    .child(
+                                        self.list_column(
+                                            body, headers, None, &palette, metrics, cx,
+                                        ),
+                                    ),
+                            ),
+                    )
+                    .children(save_sheet),
+            )
+            .child(div().absolute().top(strip_top).left_0().child(strip))
             .into_any_element()
     }
 }

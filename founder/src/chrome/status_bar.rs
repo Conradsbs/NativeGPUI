@@ -1,4 +1,4 @@
-use gpui::{AnyElement, Context, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, Pixels, Window, div, prelude::*, px};
 use native_gpui::tokens::{self, SystemColor};
 use native_gpui::{LabelAlign, native_label, native_slider};
 
@@ -11,13 +11,19 @@ use crate::frame::ns_window;
 use crate::view::{GALLERY_VIEW, ICON_VIEW};
 use crate::views::icon::{SIZE_STEPS, size_slider, slider_size};
 
-const BAR_H: f32 = 28.;
+pub(crate) const BAR_H: f32 = 28.;
 
 const TEXT_TRAIL: f32 = 12.;
 const SIDE_W: f32 = 120.;
 
 impl FinderDemo {
     pub(crate) fn toggle_status_bar(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.in_pane {
+            if let Some(host) = self.above.as_ref().and_then(gpui::WeakEntity::upgrade) {
+                host.update(cx, |host, cx| host.toggle_status_bar(window, cx));
+            }
+            return;
+        }
         self.status_bar_shown = !self.status_bar_shown;
         crate::prefs::set_shows_status_bar(self.status_bar_shown);
         cx.notify();
@@ -37,7 +43,10 @@ impl FinderDemo {
         self.status_bar_shown = crate::prefs::shows_status_bar();
     }
 
-    pub(crate) fn status_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    /// `width` is the bar's laid-out width: this taffy build does not resolve `flex-grow`
+    /// or percentage widths for in-row children, so the label region's width
+    /// is computed explicitly.
+    pub(crate) fn status_bar(&mut self, width: Pixels, cx: &mut Context<Self>) -> AnyElement {
         let count = self.lines(false).len();
         let chosen = self.selected.len();
         let available = byte_string(available_bytes(self.here()));
@@ -70,10 +79,14 @@ impl FinderDemo {
             )
         };
         let slider = matches!(self.view, ICON_VIEW | GALLERY_VIEW);
+        // The side regions only exist to balance the right-hand controls, so
+        // they collapse to nothing when the controls aren't there.
+        let side_w = if slider { SIDE_W } else { 0. };
         let paint = BarPaint::now();
 
         div()
             .h(px(BAR_H))
+            .w_full()
             .flex_none()
             .relative()
             .flex()
@@ -82,19 +95,26 @@ impl FinderDemo {
             .px(px(12.))
             .child(edge_row(0., paint.rule[0]))
             .child(edge_row(EDGE_ROW, paint.rule[1]))
-            .child(div().w(px(SIDE_W)).flex_none())
+            .child(div().w(px(side_w)).flex_none())
             .child(
-                div().flex_1().mr(px(TEXT_TRAIL)).child(
-                    native_label("ng.finder.status.text", &text)
-                        .font_size(tokens::small_system_font_size())
-                        .tabular(true)
-                        .color(SystemColor::SecondaryLabel)
-                        .align(LabelAlign::Center),
-                ),
+                div()
+                    .w(width - px(24. + 2. * side_w + TEXT_TRAIL))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .mr(px(TEXT_TRAIL))
+                    .child(
+                        native_label("ng.finder.status.text", &text)
+                            .font_size(tokens::small_system_font_size())
+                            .tabular(true)
+                            .color(SystemColor::SecondaryLabel)
+                            .align(LabelAlign::Center),
+                    ),
             )
             .child(
                 div()
-                    .w(px(SIDE_W))
+                    .w(px(side_w))
                     .flex_none()
                     .flex()
                     .justify_end()

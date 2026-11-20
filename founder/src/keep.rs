@@ -74,6 +74,7 @@ pub(crate) fn follow_quit(cx: &mut App) {
         std::mem::forget(observer);
     }
     cx.on_app_quit(|cx| {
+        crate::shared_selection::clear();
         let always = defaults().boolForKey(&NSString::from_str("NSQuitAlwaysKeepsWindows"));
         if always != QUIT_ALTERNATE.get().unwrap_or(false) {
             save(cx);
@@ -160,6 +161,9 @@ fn join(tab: WindowHandle<FinderDemo>, host: Option<AnyWindowHandle>, view: usiz
 fn save(cx: &mut App) {
     let mut open: Vec<(Retained<NSWindow>, String)> = Vec::new();
     for handle in cx.windows() {
+        if crate::spare::is_spare(handle) {
+            continue;
+        }
         let Some(finder) = handle.downcast::<FinderDemo>() else {
             continue;
         };

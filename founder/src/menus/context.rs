@@ -137,6 +137,9 @@ pub(crate) fn item(selected: &HashSet<SharedString>, line: &Line) -> Menu {
         }
         None => menu.item(MenuEntry::item("Open"), Act::Open),
     }
+    if line.row.dataless {
+        menu.item(MenuEntry::item("Download Now"), Act::DownloadNow);
+    }
     let package = if line.row.package {
         Some(intern(&line.key))
     } else {
@@ -275,7 +278,45 @@ pub(crate) fn item(selected: &HashSet<SharedString>, line: &Line) -> Menu {
         MenuEntry::item("Quick Actions").symbol("gearshape"),
         crate::quick_actions::menu_rows(&crate::quick_actions::offered(&faces)),
     );
+    drive_rows(&mut menu, selected, line, in_selection);
     menu
+}
+
+/// Finder's inline provider block for Google Drive items, with Drive's icon.
+fn drive_rows(menu: &mut Menu, selected: &HashSet<SharedString>, line: &Line, in_selection: bool) {
+    let chosen: Vec<PathBuf> = if in_selection {
+        selected.iter().map(|key| PathBuf::from(key.as_ref())).collect()
+    } else {
+        vec![PathBuf::from(line.key.as_ref())]
+    };
+    if !crate::drive::all_in_drive(&chosen) {
+        return;
+    }
+    let dataless = if in_selection {
+        selected_lines(selected).any(|line| line.row.dataless)
+    } else {
+        line.row.dataless
+    };
+    if dataless {
+        menu.item(MenuEntry::item("Make available offline"), Act::DriveOffline);
+    } else {
+        menu.item(MenuEntry::item("Remove download"), Act::DriveOnline);
+    }
+    if chosen.len() == 1 {
+        menu.item(MenuEntry::item("Open with Google Drive"), Act::DriveOpen);
+        menu.item(MenuEntry::item("Share with Google Drive"), Act::DriveShare);
+        menu.item(MenuEntry::item("Copy link to clipboard"), Act::DriveLink);
+        if line.row.opens.is_none() {
+            menu.item(
+                MenuEntry::item("Add shortcut to Google Drive"),
+                Act::DriveShortcut,
+            );
+            menu.item(
+                MenuEntry::item("Manage versions with Google Drive"),
+                Act::DriveVersions,
+            );
+        }
+    }
 }
 
 fn remote_item(line: &Line, many: bool, chosen: usize) -> Menu {

@@ -14,12 +14,19 @@ pub(crate) fn toolbar_rule() -> bool {
     *BEFORE_27
 }
 
-pub(crate) fn band_edge(band: Pixels, header: Pixels, scrolled: Pixels, ruled: bool) -> AnyElement {
+/// `owner` keeps each pane's edge its own: a split window shows one per side.
+pub(crate) fn band_edge(
+    owner: u64,
+    band: Pixels,
+    header: Pixels,
+    scrolled: Pixels,
+    ruled: bool,
+) -> AnyElement {
     div()
         .absolute()
         .inset_0()
         .child(
-            scroll_edge_effect("ng.finder.band")
+            scroll_edge_effect(("ng.finder.band", owner))
                 .header(header)
                 .scrolled(scrolled)
                 .separator(!ruled),

@@ -212,6 +212,8 @@ pub(super) struct Private {
     pub subdued: bool,
     pub scrim: bool,
     pub lensing: bool,
+    /// Raw `_contentLensing` state, when it must match a system control's.
+    pub lensing_state: Option<isize>,
 }
 
 impl Private {
@@ -252,7 +254,7 @@ impl Private {
             (
                 sel!(_contentLensing),
                 sel!(set_contentLensing:),
-                2 * isize::from(self.lensing),
+                self.lensing_state.unwrap_or(2 * isize::from(self.lensing)),
             ),
         ] {
             if read_isize(view, getter) != Some(value) {

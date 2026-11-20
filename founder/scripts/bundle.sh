@@ -4,9 +4,11 @@ set -uo pipefail
 cd "$(dirname "$0")/../.." || exit 1
 root=$PWD
 
-product="Found'er"
+product="cbx finder"
 icon_name=Founder
-bundle_id=dev.cafekery.founder
+# Own id: the original Found'er keeps dev.cafekery.founder, and a shared id makes
+# Launch Services hand either app's launches to whichever copy is already running.
+bundle_id=com.conradbaulig.cbxfinder
 app="dist/$product.app"
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' founder/Cargo.toml | head -1)
 build_number=$(git rev-list --count HEAD 2>/dev/null || echo 0)
@@ -30,7 +32,7 @@ fi
 icon="founder/assets/$icon_name.icon"
 icon_keys=
 if [ -d "$icon" ]; then
-  if xcrun actool --output-format human-readable-text --app-icon "$icon_name" \
+  if DEVELOPER_DIR=${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer} xcrun actool --output-format human-readable-text --app-icon "$icon_name" \
     --output-partial-info-plist "$PWD/$app/Contents/Resources/icon.plist" --target-device mac \
     --minimum-deployment-target 26.0 --platform macosx \
     --compile "$PWD/$app/Contents/Resources" "$PWD/$icon" >/dev/null; then

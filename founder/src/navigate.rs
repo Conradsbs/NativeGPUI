@@ -52,7 +52,7 @@ pub(crate) fn typed_path(text: &str) -> PathBuf {
     PathBuf::from(if trimmed.is_empty() { "/" } else { trimmed })
 }
 
-fn display_name(path: &'static str) -> String {
+pub(crate) fn display_name(path: &'static str) -> String {
     thread_local! {
         static NAMED: RefCell<Option<(&'static str, String)>> = const { RefCell::new(None) };
     }
@@ -95,6 +95,7 @@ pub(crate) fn browser_windows(cx: &App) -> Vec<WindowHandle<FinderDemo>> {
     }
     windows
         .into_iter()
+        .filter(|window| !crate::spare::is_spare(*window))
         .filter_map(|window| window.downcast::<FinderDemo>())
         .collect()
 }
@@ -556,7 +557,7 @@ impl FinderDemo {
         self.travel(arriving, true, window, cx);
     }
 
-    fn arrive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn arrive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.arriving = None;
         crate::search_field::clear(window);
         self.enter(cx);
@@ -577,6 +578,7 @@ impl FinderDemo {
         self.icons.forget();
         self.clear_type_filter();
         self.follow_status_bar();
+        self.follow_pathname_bar();
         let here = self.here();
         self.list_look = ListLook::of(here);
         self.load_columns();

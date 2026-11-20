@@ -1028,6 +1028,7 @@ pub(crate) fn finder_look_number(settings: &str, key: &str) -> Option<f64> {
 }
 
 const SHOW_PATH_BAR: &str = "ShowPathbar";
+const SHOW_PATHNAME_BAR: &str = "ShowPathnameBar";
 const SHOW_STATUS_BAR: &str = "ShowStatusBar";
 const SHOW_SIDEBAR: &str = "ShowSidebar";
 const SIDEBAR_WIDTH: &str = "SidebarWidth2";
@@ -1039,6 +1040,14 @@ pub(crate) fn shows_path_bar() -> bool {
 
 pub(crate) fn set_shows_path_bar(on: bool) {
     set_setting_on(SHOW_PATH_BAR, on);
+}
+
+pub(crate) fn shows_pathname_bar() -> bool {
+    setting_on(SHOW_PATHNAME_BAR, true)
+}
+
+pub(crate) fn set_shows_pathname_bar(on: bool) {
+    set_setting_on(SHOW_PATHNAME_BAR, on);
 }
 
 pub(crate) fn shows_status_bar() -> bool {

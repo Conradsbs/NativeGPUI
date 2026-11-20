@@ -62,6 +62,11 @@ pub fn add_tab(window: AnyWindowHandle, tab: &Window, cx: &mut App) {
         CATransaction::begin();
         host.addTabbedWindow_ordered(&tab, NSWindowOrderingMode::Above);
         tab.makeKeyAndOrderFront(None);
+        // Joining the group adds the tab bar; lay out for it before drawing,
+        // or the first frame shows the rows where the bar now sits.
+        if let Some(content) = tab.contentView() {
+            content.layoutSubtreeIfNeeded();
+        }
         draw_now(&view);
         CATransaction::commit();
     })

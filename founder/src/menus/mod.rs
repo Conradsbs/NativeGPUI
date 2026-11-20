@@ -1,4 +1,4 @@
-mod actions;
+pub(crate) mod actions;
 mod bar;
 mod context;
 mod edit;

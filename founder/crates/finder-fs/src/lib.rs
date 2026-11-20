@@ -1,3 +1,4 @@
+pub mod cloud;
 pub mod comment;
 pub mod complete;
 pub mod custom_icon;

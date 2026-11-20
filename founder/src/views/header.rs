@@ -19,6 +19,9 @@ use crate::ui::click_kind;
 use crate::view::overflows;
 use crate::views::list::{ICON_SMALL, detail_text, name_prefix};
 
+/// The narrowest a split pane lets the name column get before it drops columns.
+const SPLIT_NAME_LEAST: f32 = 180.;
+
 const COL_DATE: f32 = 181.;
 const COL_SIZE: f32 = 97.;
 const COL_KIND: f32 = 115.;
@@ -207,8 +210,27 @@ impl FinderDemo {
         self.list_span = span;
     }
 
+    /// How many of the columns show. A split pane is too narrow for all of
+    /// them: it keeps the leading ones that fit beside a readable name, and
+    /// the rest come back as the pane widens.
+    pub(crate) fn fitting_columns(&self) -> usize {
+        if !self.split_shown() {
+            return self.list_columns.len();
+        }
+        let mut room = self.list_room - PANE_INSET - self.name_min_w().max(SPLIT_NAME_LEAST);
+        let mut count = 0;
+        for spec in &self.list_columns {
+            room -= spec.width;
+            if room < 0. {
+                break;
+            }
+            count += 1;
+        }
+        count
+    }
+
     pub(crate) fn shown_columns(&self) -> Vec<ColumnSpec> {
-        let mut columns = self.list_columns.clone();
+        let mut columns = self.list_columns[..self.fitting_columns()].to_vec();
         if let Some(last) = columns.last_mut() {
             last.width += LAST_EXTRA;
         }

@@ -12,14 +12,12 @@ use native_gpui::{
     ToolbarSelection, ToolbarStyle, chrome_host, set_customizable_toolbar,
 };
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Bool};
+use objc2::runtime::Bool;
 use objc2_app_kit::{
     NSBezierPath, NSColor, NSImage, NSMenuToolbarItem, NSToolbarItem, NSWindow, NSWindowStyleMask,
     NSWindowTitleVisibility,
 };
-use objc2_foundation::{
-    MainThreadMarker, NSDictionary, NSNumber, NSPoint, NSRect, NSSize, NSString, NSUserDefaults,
-};
+use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
 
 use crate::app::FinderDemo;
 use crate::data::{Column, GROUP_KEYS};
@@ -29,7 +27,7 @@ use crate::view::{GALLERY_VIEW, ICON_VIEW};
 use crate::views::header::column_title;
 use crate::views::icon::Arrangement;
 
-pub(crate) type ToolbarState = (usize, usize, bool, bool, bool, bool, usize, bool, bool);
+pub(crate) type ToolbarState = (usize, usize, bool, bool, bool, bool, usize, bool, bool, usize);
 
 const AIRDROP_ART: f32 = 18.;
 const AIRDROP_BOX: f64 = 21.;
@@ -139,17 +137,8 @@ const VIEWS: [(&str, &str, &str); 4] = [
     ("squares.below.rectangle", "as Gallery", "gallery view"),
 ];
 const SEARCH_W: f32 = 240.;
-const WINDOW_RADIUS: f64 = 26.;
-/// AppKit 27's own radius for every titled window, panel and sheet but alerts.
+/// AppKit's own radius for every titled window, panel and sheet but alerts.
 pub(crate) const SYSTEM_RADIUS: f64 = 16.;
-
-/// AppKit's corner radius for all titled windows but utility panels, read once as the first opens.
-pub(crate) fn concentric_corners() {
-    let key = NSString::from_str("NSConvolutionOverride1");
-    let radius = NSNumber::new_f64(WINDOW_RADIUS);
-    let defaults = NSDictionary::from_slices(&[&*key], &[&*radius as &AnyObject]);
-    unsafe { NSUserDefaults::standardUserDefaults().registerDefaults(&defaults) };
-}
 
 pub(crate) fn system_corners(window: &Window) {
     if let Some(window) = crate::frame::ns_window(window) {
@@ -311,12 +300,27 @@ fn read<T: Default>(
 }
 
 impl FinderDemo {
+    /// Rebuilds the window toolbar. On a split window the focused pane wins:
+    /// its handlers carry its own entity, so clicks land in the right list.
     pub(crate) fn install_toolbar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.in_pane {
+            self.install_toolbar_inner(window, cx);
+            return;
+        }
+        if let Some(peer) = self.active_pane(window, cx) {
+            peer.update(cx, |peer, cx| peer.install_toolbar_inner(window, cx));
+            self.toolbar_for = Some(peer.read(cx).toolbar_state());
+            return;
+        }
         if self.sidebar.is_none() {
             return;
         }
+        self.install_toolbar_inner(window, cx);
+    }
+
+    fn install_toolbar_inner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let state = self.toolbar_state();
-        let (_, _, picked, shareable, cloud, progress, _, airdrop, local) = state;
+        let (_, _, picked, shareable, cloud, progress, _, airdrop, local, _) = state;
         let this = cx.entity().downgrade();
         let tool = |(id, symbol, label, tip, run): Tool, enabled: bool| {
             ToolbarItem::symbol(id, symbol, label)
@@ -435,7 +439,13 @@ impl FinderDemo {
                     }),
             );
         }
-        set_customizable_toolbar(window, cx, ToolbarStyle::Unified, &items, &CUSTOMIZATION);
+        set_customizable_toolbar(
+            window,
+            cx,
+            ToolbarStyle::Unified,
+            &items,
+            &CUSTOMIZATION,
+        );
         place_progress(window, progress);
         if let Some(ns_window) = chrome_host(window).window() {
             // GPUI hides the title whenever the titlebar is transparent, which `window_options` is.
@@ -461,6 +471,7 @@ impl FinderDemo {
             self.view,
             self.airdrop_shown(),
             !crate::remote::is_remote(self.here()),
+            self.in_pane as usize,
         )
     }
 

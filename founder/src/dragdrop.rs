@@ -39,6 +39,9 @@ pub(crate) struct RowDrag {
     pub(crate) key: SharedString,
 }
 
+/// Marker for the split view's divider drag; carries no files.
+pub(crate) struct SplitDrag;
+
 pub(crate) trait Grabbed: 'static {
     fn carries(&self, selected: &HashSet<SharedString>, key: &SharedString) -> bool;
     fn keys(&self, selected: &HashSet<SharedString>) -> Vec<SharedString>;

@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use finder_fs::ops::{Conflict, Op, Restore};
-use gpui::{
+use gpui::{AnyWindowHandle, 
     App, Bounds, Context, Pixels, Point, SharedString, Window, WindowHandle, point, px, size,
 };
 use native_gpui::surfaces::SurfaceEdge;
@@ -17,7 +17,7 @@ use crate::prefs::{self, WindowTarget};
 use crate::search::RECENTS;
 use crate::sound::Sound;
 use crate::views::icon::Arrangement;
-use crate::{home, open_finder_tab, open_finder_window};
+use crate::{home, open_finder_window};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Act {
@@ -72,6 +72,14 @@ pub(crate) enum Act {
     Slideshow,
     Toggle(Column),
     Quick(crate::quick_actions::QuickAct),
+    DownloadNow,
+    DriveOffline,
+    DriveOnline,
+    DriveOpen,
+    DriveShare,
+    DriveLink,
+    DriveShortcut,
+    DriveVersions,
 }
 
 pub(super) fn original_of(path: &Path) -> Option<PathBuf> {
@@ -228,8 +236,39 @@ impl FinderDemo {
             Act::Slideshow => self.slideshow(window, cx),
             Act::Toggle(column) => self.toggle_column(column, cx),
             Act::Quick(act) => self.run_quick(act, cx),
+            Act::DownloadNow => crate::drive::download_now(&self.paths()),
+            Act::DriveOffline => crate::drive::download_now(&self.paths()),
+            Act::DriveOnline => crate::drive::remove_downloads(&self.paths()),
+            Act::DriveOpen | Act::DriveShare | Act::DriveShortcut | Act::DriveVersions => {
+                let mode = match act {
+                    Act::DriveShare => "share",
+                    Act::DriveShortcut => "shortcut",
+                    Act::DriveVersions => "versions",
+                    _ => "open",
+                };
+                self.open_in_drive(mode, cx);
+            }
+            Act::DriveLink => {
+                if let Some(link) = self.drive_link() {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(link));
+                }
+            }
         }
         cx.notify();
+    }
+
+    fn open_in_drive(&mut self, mode: &str, cx: &mut Context<Self>) {
+        let Some(path) = self.paths().into_iter().next() else {
+            return;
+        };
+        if let Some(url) = crate::drive::open_web(&path, path.is_dir(), mode) {
+            cx.open_url(&url);
+        }
+    }
+
+    fn drive_link(&self) -> Option<String> {
+        let path = self.paths().into_iter().next()?;
+        crate::drive::web_url(&path, path.is_dir())
     }
 
     pub(crate) fn new_folder(&mut self, cx: &mut Context<Self>) {
@@ -524,11 +563,27 @@ impl FinderDemo {
     }
 
     pub(crate) fn open_tab(&self, id: &'static str, window: &Window, cx: &mut Context<Self>) {
+        crate::latency::begin("new tab");
         let host = window.window_handle();
         let bounds = window.window_bounds();
         let start = if is_listing(id) { self.here() } else { id };
+        // A waiting spare joins the group drawn: attached and painted in one
+        // transaction, so it never shows blank or untitled.
+        let spare_target = new_window_target();
+        if let Some(tab) = crate::spare::take(id, || self.listing_of(start), cx) {
+            crate::latency::expect(AnyWindowHandle::from(tab).window_id());
+            tab.update(cx, |_, tab, cx| {
+                crate::spare::adopt(tab);
+                native_gpui::add_tab(host, tab, cx);
+            })
+            .ok();
+            crate::spare::warm_later(spare_target, bounds, cx);
+            return;
+        }
+        let seed = self.listing_of(start);
         cx.defer(move |cx| {
-            let tab = open_finder_tab(start, bounds, cx);
+            let tab = crate::open_finder_tab_seeded(start, seed, bounds, cx);
+            crate::latency::expect(AnyWindowHandle::from(tab).window_id());
             tab.update(cx, |demo: &mut FinderDemo, tab, cx| {
                 if start != id {
                     demo.show_tag(id, tab, cx);
@@ -536,6 +591,7 @@ impl FinderDemo {
                 native_gpui::add_tab(host, tab, cx);
             })
             .ok();
+            crate::spare::warm_later(spare_target, bounds, cx);
         });
     }
 

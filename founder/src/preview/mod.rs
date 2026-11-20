@@ -41,7 +41,7 @@ pub(crate) const LIST_MIN_W: f32 = 316.;
 pub(crate) const INSET: f32 = 10.;
 const MIN_W: f32 = 240.;
 const MAX_W: f32 = 480.;
-const RESIZE_EDGE: f32 = 6.;
+pub(crate) const RESIZE_EDGE: f32 = 6.;
 const HOLD: Duration = Duration::from_millis(120);
 /// The split view takes a click within 2pt of its divider for itself.
 const DIVIDER_GRAB: f32 = 3.;
@@ -429,8 +429,13 @@ impl FinderDemo {
         let viewport = window.viewport_size();
         let key = window.is_window_active();
         self.list_focused = self.focus.is_focused(window) && key;
-        self.list_room =
-            f32::from(viewport.width) - f32::from(metrics.left) - f32::from(metrics.right);
+        let inner = f32::from(viewport.width) - f32::from(metrics.left) - f32::from(metrics.right);
+        // Split, the left pane lists in its own share of the width.
+        self.list_room = if self.peer.is_some() {
+            inner * (1. - self.split_target())
+        } else {
+            inner
+        };
         self.pane_h = f32::from(viewport.height - metrics.top - metrics.bottom) - RESIZE_EDGE;
         self.fit_name_column();
 

@@ -1965,6 +1965,23 @@ pub fn titlebar_band(window: &Window) -> Pixels {
     px((frame.size.height - ns_window.contentLayoutRect().size.height) as f32)
 }
 
+/// Hides the close, minimize and zoom buttons; AppKit can bring them back when
+/// it rebuilds the titlebar, so callers repeat this every frame.
+pub fn no_traffic_lights(window: &Window) {
+    let ns_window = gpui_window(window);
+    for which in [
+        NSWindowButton::CloseButton,
+        NSWindowButton::MiniaturizeButton,
+        NSWindowButton::ZoomButton,
+    ] {
+        if let Some(button) = ns_window.standardWindowButton(which) {
+            if !button.isHidden() {
+                button.setHidden(true);
+            }
+        }
+    }
+}
+
 pub fn traffic_light_inset(window: &Window) -> Option<Point<Pixels>> {
     let ns_window = gpui_window(window);
     let button = ns_window.standardWindowButton(NSWindowButton::CloseButton)?;
