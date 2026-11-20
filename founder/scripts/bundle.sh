@@ -60,6 +60,9 @@ doc_keys=$(cat <<'TYPES'
 TYPES
 )
 
+# Scripts and apps ask it for its selection the way they ask Finder.
+cp founder/assets/cbxfinder.sdef "$app/Contents/Resources/" || exit 1
+
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -80,6 +83,8 @@ $doc_keys
 	<key>LSMinimumSystemVersion</key>	<string>26.0</string>
 	<key>NSHighResolutionCapable</key>	<true/>
 	<key>NSPrincipalClass</key>		<string>NSApplication</string>
+	<key>NSAppleScriptEnabled</key>		<true/>
+	<key>OSAScriptingDefinition</key>	<string>cbxfinder.sdef</string>
 	<key>NSSupportsAutomaticTermination</key><true/>
 	<key>NSSupportsSuddenTermination</key>	<true/>
 	<key>NSDesktopFolderUsageDescription</key>	<string>$product lists your Desktop the way Finder does.</string>

@@ -209,6 +209,8 @@ pub(crate) struct FinderDemo {
     pub(crate) tab_hover: Option<usize>,
     /// A dragged tab is over this pane's list, where it can drop.
     pub(crate) tab_drop_hover: bool,
+    /// A dragged tab is over this pane's strip: the gap it would land in.
+    pub(crate) tab_insert: Option<usize>,
 }
 
 impl FinderDemo {
@@ -395,6 +397,7 @@ impl FinderDemo {
             pane_tab: 0,
             tab_hover: None,
             tab_drop_hover: false,
+            tab_insert: None,
         };
         this.set_order(this.view_sort(this.view));
         this.load_columns();

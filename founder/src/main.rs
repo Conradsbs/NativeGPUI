@@ -162,6 +162,7 @@ fn main() {
         })
         .detach();
         keep::follow_quit(cx);
+        shared_selection::answer_scripts();
         reread_once_indexed(cx);
         thumbs::follow_thumbnails(cx);
         pictures::follow_pictures(cx);

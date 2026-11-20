@@ -4,8 +4,12 @@
 //! ~/Library/Application Support/Founder/selection.json as
 //! `{"pid": …, "folder": "/…", "selection": ["/…", …]}`. Written off the main
 //! thread, removed when the app quits.
+//!
+//! Any other app or script can ask it directly, as it would ask Finder:
+//! `tell application id "com.conradbaulig.cbxfinder" to get selection` (or
+//! `insertion location`), from the dictionary in assets/cbxfinder.sdef.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, OnceLock};
@@ -17,6 +21,8 @@ const SETTLE: Duration = Duration::from_millis(30);
 thread_local! {
     /// The last folder and selection revision written, so unchanged frames cost nothing.
     static SENT: Cell<Option<(&'static str, u64)>> = const { Cell::new(None) };
+    /// The same, for AppleScript to read on the main thread.
+    static SHOWN: RefCell<(Option<PathBuf>, Vec<PathBuf>)> = const { RefCell::new((None, Vec::new())) };
 }
 
 pub(crate) fn file() -> PathBuf {
@@ -49,6 +55,7 @@ pub(crate) fn report(here: &'static str, rev: u64, picks: impl FnOnce() -> Vec<P
     } else {
         picks.first().and_then(|pick| pick.parent()).map(Path::to_path_buf)
     };
+    SHOWN.set((folder.clone(), picks.clone()));
     let text = |path: &Path| json_string(&path.to_string_lossy());
     let json = format!(
         "{{\"pid\": {}, \"folder\": {}, \"selection\": [{}]}}\n",
@@ -96,4 +103,74 @@ fn json_string(text: &str) -> String {
     }
     out.push('"');
     out
+}
+
+/// Answers AppleScript's `selection` and `insertion location` (the sdef's
+/// `cbxSelection` and `cbxInsertionLocation` keys), which AppKit's scripting
+/// asks the app delegate for once it says it handles them.
+pub(crate) fn answer_scripts() {
+    use objc2::runtime::{AnyClass, AnyObject, Imp};
+    use objc2_app_kit::NSApplication;
+    use objc2_foundation::MainThreadMarker;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some(delegate) = NSApplication::sharedApplication(mtm).delegate() else {
+        return;
+    };
+    let delegate: &AnyObject = delegate.as_ref();
+    let class: &AnyClass = delegate.class();
+    let add = |name: &std::ffi::CStr, imp: Imp, types: &std::ffi::CStr| unsafe {
+        objc2::ffi::class_addMethod(
+            class as *const AnyClass as *mut AnyClass,
+            objc2::runtime::Sel::register(name),
+            imp,
+            types.as_ptr(),
+        );
+    };
+    unsafe {
+        add(
+            c"application:delegateHandlesKey:",
+            std::mem::transmute::<HandlesKey, Imp>(handles_key),
+            c"B@:@@",
+        );
+        add(c"cbxSelection", std::mem::transmute::<Getter, Imp>(script_selection), c"@@:");
+        add(c"cbxInsertionLocation", std::mem::transmute::<Getter, Imp>(script_folder), c"@@:");
+    }
+}
+
+type HandlesKey = extern "C" fn(
+    &objc2::runtime::AnyObject,
+    objc2::runtime::Sel,
+    *mut objc2::runtime::AnyObject,
+    *mut objc2_foundation::NSString,
+) -> objc2::runtime::Bool;
+type Getter = extern "C" fn(&objc2::runtime::AnyObject, objc2::runtime::Sel) -> *mut objc2::runtime::AnyObject;
+
+extern "C" fn handles_key(
+    _: &objc2::runtime::AnyObject,
+    _: objc2::runtime::Sel,
+    _: *mut objc2::runtime::AnyObject,
+    key: *mut objc2_foundation::NSString,
+) -> objc2::runtime::Bool {
+    let key = unsafe { key.as_ref() }.map(|key| key.to_string());
+    objc2::runtime::Bool::new(matches!(key.as_deref(), Some("cbxSelection" | "cbxInsertionLocation")))
+}
+
+fn file_url(path: &Path) -> objc2::rc::Retained<objc2_foundation::NSURL> {
+    objc2_foundation::NSURL::fileURLWithPath(&objc2_foundation::NSString::from_str(&path.to_string_lossy()))
+}
+
+extern "C" fn script_selection(_: &objc2::runtime::AnyObject, _: objc2::runtime::Sel) -> *mut objc2::runtime::AnyObject {
+    let urls: Vec<_> = SHOWN.with_borrow(|(_, picks)| picks.iter().map(|pick| file_url(pick)).collect());
+    let array = objc2_foundation::NSArray::from_retained_slice(&urls);
+    objc2::rc::Retained::autorelease_return(objc2::rc::Retained::into_super(array).into_super())
+}
+
+extern "C" fn script_folder(_: &objc2::runtime::AnyObject, _: objc2::runtime::Sel) -> *mut objc2::runtime::AnyObject {
+    match SHOWN.with_borrow(|(folder, _)| folder.as_deref().map(file_url)) {
+        Some(url) => objc2::rc::Retained::autorelease_return(objc2::rc::Retained::into_super(url).into_super()),
+        None => std::ptr::null_mut(),
+    }
 }

@@ -34,6 +34,9 @@ const PLUS_GAP: f32 = 6.;
 const CLOSE_BOX: f32 = 18.;
 /// The window tab bar's titles: 11 pt regular, the active one in full label colour.
 const TITLE_PT: f32 = 11.;
+/// The bar marking where a dragged tab would drop.
+const CARET_W: f32 = 2.;
+const CARET_H: f32 = 18.;
 
 /// One side tab: the folder it shows and its own back/forward history, so
 /// switching to it restores it at once instead of navigating there.
@@ -335,7 +338,12 @@ impl FinderDemo {
             self.open_split_with(tab, window, cx);
             return;
         }
-        // From the other side: it joins this side's tabs, in front.
+        // From the other side: it joins this side's tabs, last.
+        self.adopt_tab(drag, self.pane_tabs.len(), window, cx);
+    }
+
+    /// The other side's dragged tab becomes this side's tab at `at`, in front.
+    fn adopt_tab(&mut self, drag: &PaneTabDrag, at: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(from) = drag.from.upgrade() else {
             return;
         };
@@ -343,8 +351,10 @@ impl FinderDemo {
             return;
         };
         self.sync_pane_tabs();
-        self.pane_tabs.push(tab);
-        self.pane_tab = self.pane_tabs.len() - 1;
+        let at = at.min(self.pane_tabs.len());
+        self.pane_tabs.insert(at, tab);
+        self.pane_tab = at;
+        self.tab_hover = None;
         self.restore_pane_tab(window, cx);
         window.focus(&self.focus, cx);
         cx.notify();
@@ -354,6 +364,59 @@ impl FinderDemo {
         window.defer(cx, move |window, cx| {
             from.update(cx, |from, cx| from.close_pane_tab(index, window, cx));
         });
+    }
+
+    /// The gap between this strip's tabs nearest `x` (0 before the first),
+    /// for a strip `width` wide whose left edge is at `left`.
+    fn tab_gap(&self, x: f32, left: f32, width: f32) -> usize {
+        let count = self.pane_tabs.len().max(1);
+        let track_w = (width - 2. * SIDE_PAD - TRACK_H - PLUS_GAP).max(60.).floor();
+        let tab_w = track_w / count as f32;
+        ((x - left - SIDE_PAD) / tab_w).round().clamp(0., count as f32) as usize
+    }
+
+    /// A tab is dragged over this strip: marks the gap it would drop into.
+    fn strip_drag_moved(&mut self, event: &DragMoveEvent<PaneTabDrag>, _: &mut Window, cx: &mut Context<Self>) {
+        let bounds = event.bounds;
+        let at = event.event.position;
+        let gap = bounds.contains(&at).then(|| {
+            self.tab_gap(f32::from(at.x), f32::from(bounds.origin.x), f32::from(bounds.size.width))
+        });
+        // Dropped back where it is, a tab of this strip goes nowhere.
+        let gap = gap.filter(|&gap| {
+            event.drag(cx).from != cx.entity().downgrade() || (gap != event.drag(cx).index && gap != event.drag(cx).index + 1)
+        });
+        if self.tab_insert != gap {
+            self.tab_insert = gap;
+            cx.notify();
+        }
+    }
+
+    /// A dragged tab let go over this strip: one of its own moves to the
+    /// marked gap; the other side's joins this side there.
+    fn strip_dropped(&mut self, drag: &PaneTabDrag, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(gap) = self.tab_insert.take() else {
+            cx.notify();
+            return;
+        };
+        if drag.from != cx.entity().downgrade() {
+            self.adopt_tab(drag, gap, window, cx);
+            return;
+        }
+        let from = drag.index;
+        if from >= self.pane_tabs.len() || gap == from || gap == from + 1 {
+            return;
+        }
+        self.sync_pane_tabs();
+        let to = if gap > from { gap - 1 } else { gap };
+        let mut order: Vec<usize> = (0..self.pane_tabs.len()).collect();
+        order.remove(from);
+        order.insert(to, from);
+        let active = self.pane_tab;
+        self.pane_tabs = order.iter().map(|&index| self.pane_tabs[index].clone()).collect();
+        self.pane_tab = order.iter().position(|&index| index == active).unwrap_or(0);
+        self.tab_hover = None;
+        cx.notify();
     }
 
     /// The drop target over this pane's list while a tab is dragged: the
@@ -446,6 +509,9 @@ impl FinderDemo {
     /// The strip, `width` wide, for this pane: built like the window's own tab bar.
     pub(crate) fn tab_strip(&mut self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         self.sync_pane_tabs();
+        if !cx.has_active_drag() {
+            self.tab_insert = None;
+        }
         let count = self.pane_tabs.len();
         let track_w = (width - 2. * SIDE_PAD - TRACK_H - PLUS_GAP).max(60.).floor();
         let tab_w = track_w / count as f32;
@@ -560,13 +626,31 @@ impl FinderDemo {
                     .children(close),
             );
         }
+        // Where a dragged tab would land: a bar in the gap, over the glass.
+        let caret = self.tab_insert.map(|gap| {
+            let x = (gap as f32 * tab_w).clamp(1., track_w - 1.);
+            div()
+                .absolute()
+                .left(px(x - CARET_W / 2.))
+                .top(px((TRACK_H - CARET_H) / 2.))
+                .w(px(CARET_W))
+                .h(px(CARET_H))
+                .child(
+                    native_rule(("ng.finder.pane.tab.caret", id))
+                        .corner_radius(CARET_W / 2.)
+                        .tint(system_color(SystemColor::ControlAccent)),
+                )
+        });
         div()
+            .id(("ng.finder.pane.tab.strip", id))
             .h(px(STRIP_H))
             .w(px(width))
             .flex()
             .items_center()
             .px(px(SIDE_PAD))
             .gap(px(PLUS_GAP))
+            .on_drag_move(cx.listener(Self::strip_drag_moved))
+            .on_drop(cx.listener(|this, drag: &PaneTabDrag, window, cx| this.strip_dropped(drag, window, cx)))
             .child(
                 div()
                     .relative()
@@ -585,7 +669,8 @@ impl FinderDemo {
                                 .tab_bar_track()
                                 .child(tabs),
                         ),
-                    ),
+                    )
+                    .children(caret),
             )
             .child(
                 div()

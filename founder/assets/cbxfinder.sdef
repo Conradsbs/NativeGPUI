@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE dictionary SYSTEM "file://localhost/System/Library/DTDs/sdef.dtd">
+<dictionary title="cbx finder Terminology" xmlns:xi="http://www.w3.org/2003/XInclude">
+	<xi:include href="file:///System/Library/ScriptingDefinitions/CocoaStandard.sdef" xpointer="xpointer(/dictionary/suite)"/>
+	<suite name="cbx finder Suite" code="CbxF" description="What the window in use shows, under the names Finder uses.">
+		<class-extension extends="application" description="cbx finder">
+			<property name="selection" code="sele" access="r" description="The items selected in the window in use.">
+				<type type="file" list="yes"/>
+				<cocoa key="cbxSelection"/>
+			</property>
+			<property name="insertion location" code="pins" type="file" access="r" description="The folder the window in use shows.">
+				<cocoa key="cbxInsertionLocation"/>
+			</property>
+		</class-extension>
+	</suite>
+</dictionary>
