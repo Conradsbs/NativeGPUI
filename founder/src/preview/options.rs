@@ -409,7 +409,11 @@ pub(crate) fn close(cx: &mut App) {
 }
 
 pub(crate) fn follow(demo: &FinderDemo, window: &Window, cx: &mut Context<FinderDemo>) {
-    if is_open() && window.is_window_active() && FOLLOWED.get() != Some(followed(demo, cx)) {
+    if is_open()
+        && window.is_window_active()
+        && demo.is_active_pane(window, cx)
+        && FOLLOWED.get() != Some(followed(demo, cx))
+    {
         show_for(demo, cx);
     }
 }

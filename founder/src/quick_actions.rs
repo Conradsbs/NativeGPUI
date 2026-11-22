@@ -151,7 +151,7 @@ impl FinderDemo {
     /// Quick Look answers to the window whose keys it takes: the main window, even from the pane.
     #[cfg(feature = "private-api")]
     fn markup(&mut self, item: PathBuf, cx: &mut Context<Self>) {
-        self.ql_shown = self.cursor.clone().map(|key| (key, self.ql_icon.bounds()));
+        self.claim_quick_look(cx);
         cx.defer(move |cx| {
             if let Some(window) = cx.active_window() {
                 window

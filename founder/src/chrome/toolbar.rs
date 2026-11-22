@@ -107,7 +107,7 @@ const PREVIEW: Tool = (
     "sidebar.right",
     "Preview",
     "Show or hide the Preview pane",
-    |this, _, cx| this.toggle_preview(cx),
+    |this, _, cx| this.on_window_pane(cx, |this, cx| this.toggle_preview(cx)),
 );
 const ICLOUD: Tool = (
     "com.apple.finder.AddP",

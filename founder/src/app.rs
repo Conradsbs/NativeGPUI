@@ -433,6 +433,41 @@ impl FinderDemo {
         self.peer.clone().filter(|_| self.peer_active)
     }
 
+    /// Whether this pane is the active side of its window (always true when not split).
+    pub(crate) fn is_active_pane(&self, window: &Window, cx: &App) -> bool {
+        if self.in_pane {
+            self.focus.is_focused(window)
+                || self
+                    .above
+                    .as_ref()
+                    .and_then(WeakEntity::upgrade)
+                    .is_some_and(|host| {
+                        let host = host.read(cx);
+                        host.peer_active && !host.focus.is_focused(window)
+                    })
+        } else {
+            self.active_pane(window, cx).is_none()
+        }
+    }
+
+    /// Focuses this pane and marks it as the active side of a split window.
+    pub(crate) fn activate_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        if self.in_pane {
+            if let Some(host) = self.above.as_ref().and_then(WeakEntity::upgrade) {
+                host.update(cx, |host, cx| {
+                    if !host.peer_active {
+                        host.peer_active = true;
+                        cx.notify();
+                    }
+                });
+            }
+        } else if self.peer_active {
+            self.peer_active = false;
+            cx.notify();
+        }
+    }
+
     /// Opens the split's second list beside this one, or closes whichever side
     /// asked: the pane closes through its `above`, the primary clears `peer`.
     pub(crate) fn toggle_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -340,6 +340,12 @@ fn chosen(demo: &FinderDemo) -> Rc<Chosen> {
 pub(crate) fn remember(demo: &FinderDemo, cx: &App) {
     super::edit::remember(demo);
     CHOSEN.set(chosen(demo));
+    let host = demo
+        .above
+        .as_ref()
+        .and_then(gpui::WeakEntity::upgrade)
+        .filter(|_| demo.in_pane);
+    let window_pane = host.as_ref().map_or(demo, |host| host.read(cx));
     MIRROR.set(Mirror {
         view: demo.view,
         sort: demo.sort,
@@ -352,10 +358,10 @@ pub(crate) fn remember(demo: &FinderDemo, cx: &App) {
         back: demo.at > 0,
         forward: demo.at + 1 < demo.history.len(),
         busy: !demo.jobs.is_empty(),
-        preview: demo.preview && !demo.preview_stray(),
-        path_bar: demo.path_bar_shown,
-        pathname_bar: demo.pathname_bar_shown,
-        status_bar: demo.status_bar_shown,
+        preview: window_pane.preview && !window_pane.preview_stray(),
+        path_bar: window_pane.path_bar_shown,
+        pathname_bar: window_pane.pathname_bar_shown,
+        status_bar: window_pane.status_bar_shown,
         options: crate::options::shown(cx),
         split: demo.in_pane || demo.peer.is_some(),
         tabs: demo.pane_tabs.len().max(1),

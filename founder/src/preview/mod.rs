@@ -56,8 +56,9 @@ pub(crate) struct PreviewWindow {
 
 #[derive(Default)]
 struct Handed {
-    key: RefCell<Option<card::CardKey>>,
+    key: RefCell<Option<(EntityId, card::CardKey)>>,
     shown: RefCell<Option<card::Shown>>,
+    finder: RefCell<Option<WeakEntity<FinderDemo>>>,
     stand_in: Cell<Option<u64>>,
     held: Cell<Option<Instant>>,
     stack: RefCell<Option<Arc<RenderImage>>>,
@@ -220,7 +221,14 @@ struct PreviewPane {
 
 impl Render for PreviewPane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(finder) = self.finder.upgrade() else {
+        let finder = self
+            .handed
+            .finder
+            .borrow()
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+            .or_else(|| self.finder.upgrade());
+        let Some(finder) = finder else {
             return div().into_any_element();
         };
         let family = tokens::text_font_family(cx).unwrap_or_else(tokens::system_font_family);
@@ -346,11 +354,18 @@ fn open_preview_window(
             handed,
         })
     });
-    finder.update(cx, |this, _| {
+    finder.update(cx, |this, cx| {
         this.preview_opening = false;
         if let Some(pane) = &opened {
             let content = this.preview_w - 2. * INSET;
-            *pane.handed.shown.borrow_mut() = this.shown(this.cursor_line().as_ref(), content);
+            if let Some(peer) = this.peer.clone().filter(|_| this.peer_active) {
+                let peer_ref = peer.read(cx);
+                *pane.handed.shown.borrow_mut() = peer_ref.shown(peer_ref.cursor_line().as_ref(), content);
+                *pane.handed.finder.borrow_mut() = Some(peer.downgrade());
+            } else {
+                *pane.handed.shown.borrow_mut() = this.shown(this.cursor_line().as_ref(), content);
+                *pane.handed.finder.borrow_mut() = Some(cx.entity().downgrade());
+            }
         }
         this.preview_window = opened;
     });
@@ -472,19 +487,41 @@ impl FinderDemo {
                 cx.defer(move |cx| open_preview_window(finder, parent, cx));
             }
         }
+        let content = self.preview_w - 2. * INSET;
+        let active = self.active_pane(window, cx);
+        let (pane_h, scale) = (self.pane_h, self.scale);
+        let (target_weak, card) = match &active {
+            Some(peer) => {
+                let id = peer.entity_id();
+                let weak = peer.downgrade();
+                let card = peer.update(cx, |peer, _| {
+                    peer.pane_h = pane_h;
+                    peer.scale = scale;
+                    peer.list_focused = peer.focus.is_focused(window) && key;
+                    peer.card_key(content, key)
+                });
+                (weak, Some((id, card)))
+            }
+            None => (
+                cx.entity().downgrade(),
+                Some((cx.entity_id(), self.card_key(content, key))),
+            ),
+        };
         let Some(pane) = &self.preview_window else {
             return;
         };
-        let content = self.preview_w - 2. * INSET;
-        let card = Some(self.card_key(content, key));
         let handed = &pane.handed;
         let landed = handed
             .stand_in
             .get()
             .is_some_and(|at| crate::icons::landed() != at);
         if *handed.key.borrow() != card || landed {
+            let awaited = match &active {
+                Some(peer) => peer.read(cx).hero_awaited(content),
+                None => self.hero_awaited(content),
+            };
             // A type icon would flash up before the picture; the card that is up waits for it.
-            if handed.shown.borrow().is_some() && self.hero_awaited(content) {
+            if handed.shown.borrow().is_some() && awaited {
                 let since = handed.held.get().unwrap_or_else(|| {
                     cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(HOLD).await;
@@ -499,7 +536,15 @@ impl FinderDemo {
                 }
             }
             handed.held.set(None);
-            *handed.shown.borrow_mut() = self.shown(self.cursor_line().as_ref(), content);
+            let shown = match &active {
+                Some(peer) => {
+                    let peer = peer.read(cx);
+                    peer.shown(peer.cursor_line().as_ref(), content)
+                }
+                None => self.shown(self.cursor_line().as_ref(), content),
+            };
+            *handed.shown.borrow_mut() = shown;
+            *handed.finder.borrow_mut() = Some(target_weak);
             *handed.key.borrow_mut() = card;
             handed.stand_in.set(None);
             App::notify(cx, pane.pane);

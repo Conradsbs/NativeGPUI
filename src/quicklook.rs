@@ -164,8 +164,10 @@ fn handle_key(panel: Option<&QLPreviewPanel>, event: Option<&NSEvent>) -> bool {
     };
     let key = match event.keyCode() {
         SPACE => {
-            if let Some(panel) = panel {
-                panel.close();
+            if !event.isARepeat() {
+                if let Some(panel) = panel {
+                    panel.close();
+                }
             }
             return true;
         }
@@ -273,6 +275,12 @@ pub fn quick_look_update(
     defer(panel(mtm), Job::Reload);
 }
 
+pub fn quick_look_on_key(on_key: impl Fn(QuickLookKey) + 'static) {
+    STATE.with_borrow_mut(|state| {
+        state.on_key = Some(Box::new(on_key));
+    });
+}
+
 pub fn quick_look_close() {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
@@ -327,28 +335,35 @@ fn run(panel: &QLPreviewPanel, job: Job) {
                 }
             }
             Job::Open | Job::Reload => {
-                if job == Job::Open || panel.isVisible() {
-                    let current = STATE.with_borrow(|state| state.current);
-                    attach(panel);
-                    unsafe {
-                        panel.reloadData();
-                        panel.setCurrentPreviewItemIndex(current as NSInteger);
+                if job == Job::Open && !STATE.with_borrow(|state| state.opening) {
+                    // Closed before the deferred open ran.
+                } else {
+                    if job == Job::Open || panel.isVisible() {
+                        let current = STATE.with_borrow(|state| state.current);
+                        attach(panel);
+                        unsafe {
+                            panel.reloadData();
+                            panel.setCurrentPreviewItemIndex(current as NSInteger);
+                        }
                     }
-                }
-                if job == Job::Open {
-                    unsafe { panel.updateController() };
-                    // Only a panel that went full screen from off screen closes when it leaves it.
-                    if STATE.with_borrow(|state| state.full_screen) {
-                        unsafe { panel.enterFullScreenMode_withOptions(None, None) };
-                    } else {
-                        panel.makeKeyAndOrderFront(None);
+                    if job == Job::Open {
+                        unsafe { panel.updateController() };
+                        // Only a panel that went full screen from off screen closes when it leaves it.
+                        if STATE.with_borrow(|state| state.full_screen) {
+                            unsafe { panel.enterFullScreenMode_withOptions(None, None) };
+                        } else {
+                            panel.makeKeyAndOrderFront(None);
+                        }
                     }
                 }
             }
         }
         next = STATE.with_borrow_mut(|state| {
-            state.opening = false;
-            state.pending.take()
+            let pending = state.pending.take();
+            if pending != Some(Job::Open) {
+                state.opening = false;
+            }
+            pending
         });
     }
     STATE.with_borrow_mut(|state| state.busy = false);

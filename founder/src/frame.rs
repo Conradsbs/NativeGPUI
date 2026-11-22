@@ -280,34 +280,6 @@ impl Render for FinderDemo {
                 .children(shared_band)
                 .child(
                     div()
-                        .track_focus(&self.focus)
-                        .key_context(LIST_CONTEXT)
-                        .on_action(cx.listener(Self::select_all))
-                        .on_action(cx.listener(Self::copy_names))
-                        .on_action(cx.listener(Self::back))
-                        .on_action(cx.listener(Self::forward))
-                        .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom(true, cx)))
-                        .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.zoom(false, cx)))
-                        .map(|element| self.menu_bar_actions(element, cx))
-                        .map(|element| self.wire_undo_redo(element, cx))
-                        .on_key_down(cx.listener(Self::on_key))
-                        .capture_any_mouse_down(cx.listener(
-                            |this, event: &gpui::MouseDownEvent, _, _| {
-                                this.pressed_at = event.position;
-                            },
-                        ))
-                        .on_drag_move(cx.listener(Self::hand_off_drag::<RowDrag>))
-                        .on_drag_move(cx.listener(Self::hand_off_drag::<TileDrag>))
-                        .on_drop(cx.listener(Self::files_dropped))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| {
-                                // The sidebar is an NSView; bare keys only reach on_key from GPUI's.
-                                native_gpui::focus_gpui(window);
-                                window.focus(&this.focus, cx);
-                                this.peer_active = false;
-                            }),
-                        )
                         .size_full()
                         .flex()
                         .flex_col()
@@ -319,7 +291,42 @@ impl Render for FinderDemo {
                                 .when(!list_view, |row| row.pl(metrics.left))
                                 .on_drag_move(cx.listener(Self::split_drag_moved))
                                 .child(
+                                    // Keep the left pane's focus and input handlers beside `peer`,
+                                    // never wrapping it: events in the right pane must not bubble
+                                    // into the left one.
                                     div()
+                                        .track_focus(&self.focus)
+                                        .key_context(LIST_CONTEXT)
+                                        .on_action(cx.listener(Self::select_all))
+                                        .on_action(cx.listener(Self::copy_names))
+                                        .on_action(cx.listener(Self::back))
+                                        .on_action(cx.listener(Self::forward))
+                                        .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
+                                            this.zoom(true, cx)
+                                        }))
+                                        .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
+                                            this.zoom(false, cx)
+                                        }))
+                                        .map(|element| self.menu_bar_actions(element, cx))
+                                        .map(|element| self.wire_undo_redo(element, cx))
+                                        .on_key_down(cx.listener(Self::on_key))
+                                        .capture_any_mouse_down(cx.listener(
+                                            |this, event: &gpui::MouseDownEvent, _, _| {
+                                                this.pressed_at = event.position;
+                                            },
+                                        ))
+                                        .on_drag_move(cx.listener(Self::hand_off_drag::<RowDrag>))
+                                        .on_drag_move(cx.listener(Self::hand_off_drag::<TileDrag>))
+                                        .on_drop(cx.listener(Self::files_dropped))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                // The sidebar is an NSView; bare keys only reach on_key from GPUI's.
+                                                native_gpui::focus_gpui(window);
+                                                window.focus(&this.focus, cx);
+                                                this.peer_active = false;
+                                            }),
+                                        )
                                         .flex_1()
                                         .h_full()
                                         .flex()
@@ -335,7 +342,8 @@ impl Render for FinderDemo {
                                                 .left(if under_sidebar { strip_left } else { px(0.) })
                                                 .child(strip)
                                         }))
-                                        .children(tab_drop),
+                                        .children(tab_drop)
+                                        .children(save_sheet),
                                 )
                                 .children(peer.map(|peer| {
                                     div()
@@ -349,8 +357,7 @@ impl Render for FinderDemo {
                                         .child(self.split_divider(metrics.top))
                                         .child(div().flex_1().h_full().child(peer))
                                 })),
-                        )
-                        .children(save_sheet),
+                        ),
                 )
                 .children(shared_rule)
                 .children(
@@ -715,12 +722,7 @@ impl FinderDemo {
             }
         }
         // This side is the one in use: focused, or the side used last.
-        let in_use = self.focus.is_focused(window)
-            || self.above.as_ref().and_then(WeakEntity::upgrade).is_some_and(|host| {
-                let host = host.read(cx);
-                host.peer_active && !host.focus.is_focused(window)
-            });
-        if in_use && window.is_window_active() {
+        if self.is_active_pane(window, cx) && window.is_window_active() {
             crate::shared_selection::report(self.here(), self.selected.rev(), || self.paths());
         }
         self.pump(window, cx);

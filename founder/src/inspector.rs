@@ -46,7 +46,7 @@ pub(crate) fn show_item(id: &'static str, demo: &FinderDemo, cx: &mut Context<Fi
 }
 
 pub(crate) fn follow(demo: &FinderDemo, window: &Window, cx: &mut Context<FinderDemo>) {
-    if OPEN.get().is_none() || !window.is_window_active() {
+    if OPEN.get().is_none() || !window.is_window_active() || !demo.is_active_pane(window, cx) {
         return;
     }
     if FOLLOWED.get() != Some(followed(demo, cx)) {

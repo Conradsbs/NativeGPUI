@@ -1,12 +1,13 @@
+use std::cell::Cell;
 use std::path::PathBuf;
 
 use gpui::{
-    AnyWindowHandle, Bounds, KeyDownEvent, Keystroke, Modifiers, Pixels, SharedString, Window,
-    prelude::*,
+    AnyWindowHandle, Bounds, EntityId, KeyDownEvent, Keystroke, Modifiers, Pixels, SharedString,
+    Window, prelude::*,
 };
 use native_gpui::{
-    QuickLookKey, quick_look, quick_look_close, quick_look_full_screen, quick_look_update,
-    quick_look_visible,
+    QuickLookKey, quick_look, quick_look_close, quick_look_full_screen, quick_look_on_key,
+    quick_look_update, quick_look_visible,
 };
 
 use crate::app::FinderDemo;
@@ -15,6 +16,12 @@ use crate::remote::Then;
 use crate::view::LIST_VIEW;
 
 type Shown = (SharedString, Option<Bounds<Pixels>>);
+
+thread_local! {
+    /// The pane currently driving the shared Quick Look panel, so an inactive
+    /// split pane or background window never steals it on render.
+    static QL_OWNER: Cell<Option<EntityId>> = const { Cell::new(None) };
+}
 
 pub(crate) struct Look {
     pub(crate) window: AnyWindowHandle,
@@ -39,9 +46,21 @@ fn key_forwarder(window: &Window, cx: &mut Context<FinderDemo>) -> impl Fn(Quick
 }
 
 impl FinderDemo {
+    pub(crate) fn close_quick_look(&mut self) {
+        self.ql_shown = None;
+        QL_OWNER.set(None);
+        quick_look_close();
+    }
+
+    #[cfg(feature = "private-api")]
+    pub(crate) fn claim_quick_look(&mut self, cx: &Context<Self>) {
+        self.ql_shown = self.cursor.clone().map(|key| (key, self.ql_icon.bounds()));
+        QL_OWNER.set(Some(cx.entity_id()));
+    }
+
     pub(crate) fn toggle_quick_look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if quick_look_visible() {
-            quick_look_close();
+            self.close_quick_look();
             return;
         }
         let Some((shown, source)) = self.quick_look_subject() else {
@@ -50,10 +69,12 @@ impl FinderDemo {
         let Some((items, current)) = self.quick_look_items(&shown) else {
             return;
         };
+        self.activate_pane(window, cx);
         if crate::remote::is_remote(&shown) {
             return self.look_remote(items, current, (shown, source), false, window, cx);
         }
         self.ql_shown = Some((shown, source));
+        QL_OWNER.set(Some(cx.entity_id()));
         quick_look(window, items, current, source, key_forwarder(window, cx));
     }
 
@@ -90,10 +111,12 @@ impl FinderDemo {
         } = look;
         match (update, quick_look_visible()) {
             (false, false) => {
+                self.activate_pane(window, cx);
                 self.ql_shown = Some(shown.clone());
+                QL_OWNER.set(Some(cx.entity_id()));
                 quick_look(window, items, current, shown.1, key_forwarder(window, cx));
             }
-            (true, true) => {
+            (true, true) if QL_OWNER.get() == Some(cx.entity_id()) => {
                 if let Some(now) = self.ql_shown.as_ref().filter(|now| now.0 == shown.0) {
                     quick_look_update(window, items, current, now.1);
                 }
@@ -110,7 +133,9 @@ impl FinderDemo {
         else {
             return;
         };
+        self.activate_pane(window, cx);
         self.ql_shown = None;
+        QL_OWNER.set(Some(cx.entity_id()));
         quick_look_full_screen(window, items, current, key_forwarder(window, cx));
     }
 
@@ -144,29 +169,52 @@ impl FinderDemo {
     }
 
     pub(crate) fn sync_quick_look(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if !quick_look_visible() {
+        let visible = quick_look_visible();
+        let id = cx.entity_id();
+        if !visible {
+            self.ql_shown = None;
+            if QL_OWNER.get() == Some(id) {
+                QL_OWNER.set(None);
+            }
+            return;
+        }
+        let action = sync_action(
+            visible,
+            QL_OWNER.get(),
+            id,
+            window.is_window_active(),
+            self.is_active_pane(window, cx),
+            !self.selected.is_empty(),
+        );
+        if action == SyncAction::Ignore {
             self.ql_shown = None;
             return;
         }
+        let taking_over = action == SyncAction::TakeOver;
         let Some(subject) = self.quick_look_subject() else {
             return;
         };
         let remote = crate::remote::is_remote(&subject.0);
-        let settled = match self.ql_shown.as_mut() {
-            Some(shown) if remote && shown.0 == subject.0 => {
-                shown.1 = subject.1;
-                true
-            }
-            Some(shown) => *shown == subject,
-            // A window that did not open the panel never hands it its folder.
-            None => self.selected.is_empty(),
-        };
+        let settled = !taking_over
+            && match self.ql_shown.as_mut() {
+                Some(shown) if remote && shown.0 == subject.0 => {
+                    shown.1 = subject.1;
+                    true
+                }
+                Some(shown) => *shown == subject,
+                // A window that did not open the panel never hands it its folder.
+                None => self.selected.is_empty(),
+            };
         if settled {
             return;
         }
         let Some((items, current)) = self.quick_look_items(&subject.0) else {
             return;
         };
+        if taking_over {
+            QL_OWNER.set(Some(id));
+            quick_look_on_key(key_forwarder(window, cx));
+        }
         self.ql_shown = Some(subject.clone());
         if remote {
             cx.defer_in(window, move |this, window, cx| {
@@ -194,5 +242,92 @@ impl FinderDemo {
             prefer_character_input: false,
         };
         self.on_key(&event, window, cx);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SyncAction {
+    Ignore,
+    Follow,
+    TakeOver,
+}
+
+fn sync_action(
+    visible: bool,
+    owner: Option<EntityId>,
+    pane: EntityId,
+    window_active: bool,
+    pane_active: bool,
+    has_selection: bool,
+) -> SyncAction {
+    if !visible {
+        return SyncAction::Ignore;
+    }
+    if owner == Some(pane) {
+        return SyncAction::Follow;
+    }
+    if window_active && pane_active && has_selection {
+        SyncAction::TakeOver
+    } else {
+        SyncAction::Ignore
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(n: u64) -> EntityId {
+        EntityId::from(n)
+    }
+
+    #[test]
+    fn inactive_split_pane_never_steals_quick_look() {
+        let (left, right) = (id(1), id(2));
+        // Left owns Quick Look; right pane has a selection but is not active.
+        assert_eq!(
+            sync_action(true, Some(left), right, true, false, true),
+            SyncAction::Ignore
+        );
+        // Right owns Quick Look; left pane has a selection but is not active.
+        assert_eq!(
+            sync_action(true, Some(right), left, true, false, true),
+            SyncAction::Ignore
+        );
+    }
+
+    #[test]
+    fn owner_keeps_driving_quick_look_while_panel_is_key() {
+        let right = id(2);
+        // While QLPreviewPanel is key, the Finder window is inactive.
+        assert_eq!(
+            sync_action(true, Some(right), right, false, true, true),
+            SyncAction::Follow
+        );
+        // A background window's pane never steals Quick Look.
+        let other_window_pane = id(3);
+        assert_eq!(
+            sync_action(true, Some(right), other_window_pane, false, true, true),
+            SyncAction::Ignore
+        );
+    }
+
+    #[test]
+    fn focusing_the_other_split_pane_with_a_selection_takes_over() {
+        let (left, right) = (id(1), id(2));
+        assert_eq!(
+            sync_action(true, Some(right), left, true, true, true),
+            SyncAction::TakeOver
+        );
+        // Clicking empty space in the other pane does not hand Quick Look its folder.
+        assert_eq!(
+            sync_action(true, Some(right), left, true, true, false),
+            SyncAction::Ignore
+        );
+        // Closed panel does nothing.
+        assert_eq!(
+            sync_action(false, Some(right), right, true, true, true),
+            SyncAction::Ignore
+        );
     }
 }

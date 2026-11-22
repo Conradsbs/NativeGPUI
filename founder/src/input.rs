@@ -1,5 +1,5 @@
 use gpui::{Context, KeyDownEvent, ScrollStrategy, Window, point, px};
-use native_gpui::{quick_look_close, quick_look_visible};
+use native_gpui::quick_look_visible;
 
 use crate::app::FinderDemo;
 use crate::view::{COLUMN_VIEW, GALLERY_VIEW, ICON_VIEW, LIST_VIEW};
@@ -31,13 +31,13 @@ impl FinderDemo {
         }
         match key {
             "escape" if self.cancel_drag(window, cx) => return,
-            "escape" if quick_look_visible() => return quick_look_close(),
+            "escape" if quick_look_visible() => return self.close_quick_look(),
             "escape" if self.type_filter.is_some() => {
                 self.clear_type_filter();
                 return cx.notify();
             }
             "space" if self.spring.is_some() => return self.spring_now(cx),
-            "space" if !self.typing() => return self.toggle_quick_look(window, cx),
+            "space" if !self.typing() && !event.is_held => return self.toggle_quick_look(window, cx),
             _ => {}
         }
         let lines = self.focused_lines();
