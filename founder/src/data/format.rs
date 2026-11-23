@@ -1,8 +1,11 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::future::{Future, poll_fn};
 use std::hash::Hash;
+use std::pin::pin;
 use std::ptr::NonNull;
 use std::rc::Rc;
+use std::task::Poll;
 use std::sync::{LazyLock, Mutex};
 use std::thread::LocalKey;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -20,7 +23,8 @@ use objc2_foundation::{
     NSAttributedString, NSBundle, NSByteCountFormatter, NSByteCountFormatterCountStyle,
     NSByteCountFormatterUnits, NSCalendar, NSCalendarDayChangedNotification, NSCalendarOptions,
     NSCalendarUnit, NSDate, NSDateFormatter, NSDateFormatterStyle, NSDictionary, NSNotification,
-    NSNotificationCenter, NSNumber, NSNumberFormatter, NSNumberFormatterStyle, NSString,
+    NSNotificationCenter, NSNumber, NSNumberFormatter, NSNumberFormatterStyle,
+    NSRelativeDateTimeFormatter, NSRelativeDateTimeFormatterUnitsStyle, NSString,
     NSSystemTimeZoneDidChangeNotification, NSTimeZone,
 };
 
@@ -48,9 +52,12 @@ pub(crate) fn reference_seconds(at: SystemTime) -> f64 {
 }
 
 static CLOCK: Signal = Signal::new();
+static SOONER: Signal = Signal::new();
 
 thread_local! {
     static DAYS: Cell<[f64; 6]> = const { Cell::new([0.; 6]) };
+    // When the soonest "minutes ago" on screen next changes its count.
+    static NEXT_MINUTE: Cell<f64> = const { Cell::new(f64::INFINITY) };
 }
 
 /// Nothing on screen asks for a date again when the day or the time zone changes under it.
@@ -77,6 +84,72 @@ pub(crate) fn follow_clock(cx: &mut App) {
         }
     })
     .detach();
+    // Wakes only while a "minutes ago" is on screen, at the moment its count changes.
+    cx.spawn(async move |cx| {
+        let mut seen = 0;
+        loop {
+            let next = NEXT_MINUTE.get();
+            if !next.is_finite() {
+                seen = SOONER.after(seen).await;
+                continue;
+            }
+            let wait = next - reference_seconds(SystemTime::now());
+            let timer = cx
+                .background_executor()
+                .timer(Duration::from_secs_f64(wait.clamp(0., 3_600.)));
+            let mut timer = pin!(timer);
+            let mut sooner = pin!(SOONER.after(seen));
+            let rung = poll_fn(|poll| {
+                if let Poll::Ready(count) = sooner.as_mut().poll(poll) {
+                    return Poll::Ready(Some(count));
+                }
+                timer.as_mut().poll(poll).map(|_| None)
+            })
+            .await;
+            match rung {
+                Some(count) => seen = count,
+                None => {
+                    NEXT_MINUTE.set(f64::INFINITY);
+                    cx.update(|cx| crate::settings::each_window(cx, |_, cx| cx.notify()));
+                }
+            }
+        }
+    })
+    .detach();
+}
+
+/// Under an hour old reads "1 minute ago" to "59 minutes ago"; from the hour on, the time again.
+fn minutes_ago(seconds: f64, short: bool) -> Option<SharedString> {
+    thread_local! {
+        static FORMATTERS: [Retained<NSRelativeDateTimeFormatter>; 2] = [
+            NSRelativeDateTimeFormatterUnitsStyle::Full,
+            NSRelativeDateTimeFormatterUnitsStyle::Short,
+        ]
+        .map(|style| {
+            let formatter = NSRelativeDateTimeFormatter::new();
+            formatter.setUnitsStyle(style);
+            formatter
+        });
+        static SEEN: RefCell<Seen<(i64, bool)>> = seen();
+    }
+    let age = reference_seconds(SystemTime::now()) - seconds;
+    if !(0. ..3_600.).contains(&age) {
+        return None;
+    }
+    let minutes = (age / 60.).floor().max(1.);
+    let changes = seconds + 60. * (minutes + 1.);
+    if changes < NEXT_MINUTE.get() {
+        NEXT_MINUTE.set(changes);
+        SOONER.ring();
+    }
+    Some(remembered(&SEEN, (minutes as i64, short), || {
+        FORMATTERS.with(|all| {
+            all[usize::from(short)]
+                .localizedStringFromTimeInterval(-minutes * 60.)
+                .to_string()
+                .into()
+        })
+    }))
 }
 
 fn midnights() -> [f64; 6] {
@@ -161,6 +234,9 @@ pub(crate) fn date_text(seconds: f64) -> SharedString {
             formatter
         };
         static SEEN: RefCell<Seen<i64>> = seen();
+    }
+    if let Some(ago) = minutes_ago(seconds, false) {
+        return ago;
     }
     remembered(&SEEN, minute(seconds), || {
         FORMATTER.with(|formatter| formatted(formatter, seconds).into())
@@ -251,6 +327,9 @@ pub(crate) fn list_date(seconds: f64, style: usize, relative: bool) -> SharedStr
             .collect()
         });
         static SEEN: RefCell<Seen<(i64, usize, bool)>> = seen();
+    }
+    if let Some(ago) = relative.then(|| minutes_ago(seconds, style == 3)).flatten() {
+        return ago;
     }
     let days = midnights();
     // Finder's date-only style shows today as its time.
@@ -581,4 +660,33 @@ pub(crate) fn byte_string(bytes: u64) -> String {
     }
     seen.insert(bytes, text.clone());
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ago(by: f64) -> f64 {
+        reference_seconds(SystemTime::now()) - by
+    }
+
+    #[test]
+    fn under_an_hour_counts_minutes() {
+        let fresh = list_date(ago(10.), 0, true);
+        assert!(fresh.contains('1') && !fresh.contains(':'), "{fresh}");
+        assert_eq!(list_date(ago(10.), 0, true), list_date(ago(90.), 0, true));
+        let five = list_date(ago(5. * 60. + 20.), 0, true);
+        assert!(five.contains('5') && !five.contains(':'), "{five}");
+        let last = list_date(ago(59. * 60. + 50.), 2, true);
+        assert!(last.contains("59") && !last.contains(':'), "{last}");
+        assert!(NEXT_MINUTE.get().is_finite());
+    }
+
+    #[test]
+    fn from_the_hour_shows_the_time() {
+        let hour = list_date(ago(3_600. + 5.), 0, true);
+        assert!(hour.contains(':'), "{hour}");
+        let absolute = list_date(ago(5. * 60.), 2, false);
+        assert!(absolute.contains(':'), "{absolute}");
+    }
 }
