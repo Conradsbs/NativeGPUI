@@ -32,6 +32,7 @@ pub use chrome::tabs::{add_tab, no_window_tabs, set_trailing_inset, tab_bar_heig
 pub use chrome::window_chrome::*;
 pub use chrome::{sidebar, window_chrome};
 pub use controls::*;
+pub use gpui_macos::drop_allows_move;
 pub use materials::*;
 pub use quicklook::*;
 pub use services::services_selection;

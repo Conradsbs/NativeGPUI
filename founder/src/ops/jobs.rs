@@ -629,6 +629,9 @@ impl FinderDemo {
                 .spawn(async move { super::put_back::remember(&undo) })
                 .detach();
         }
+        if let Op::Move { items, .. } = &row.op {
+            super::clipboard::moved(items, &done.results);
+        }
         let entry = self.note(row, &done);
         self.settled(super::touched(&row.op), done.results, row.after, cx);
         entry

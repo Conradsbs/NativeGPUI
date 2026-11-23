@@ -115,6 +115,8 @@ const NSDragOperationNone: NSDragOperation = 0;
 #[allow(non_upper_case_globals)]
 const NSDragOperationCopy: NSDragOperation = 1;
 #[allow(non_upper_case_globals)]
+const NSDragOperationGeneric: NSDragOperation = 4;
+#[allow(non_upper_case_globals)]
 const NSDragOperationMove: NSDragOperation = 16;
 const NSDRAGGING_CONTEXT_OUTSIDE_APPLICATION: NSInteger = 0;
 const NSDRAGGING_CONTEXT_WITHIN_APPLICATION: NSInteger = 1;
@@ -3832,10 +3834,7 @@ extern "C" fn dragging_entered(this: &Object, _: Sel, dragging_info: id) -> NSDr
     if let Some(event) = paths.map(|paths| FileDropEvent::Entered { position, paths })
         && send_file_drop_event(window_state, event)
     {
-        if is_source_window {
-            return NSDragOperationMove;
-        }
-        return NSDragOperationCopy;
+        return drop_operation(is_source_window, dragging_info);
     }
     NSDragOperationNone
 }
@@ -3845,14 +3844,37 @@ extern "C" fn dragging_updated(this: &Object, _: Sel, dragging_info: id) -> NSDr
     let window_state = unsafe { get_window_state(this) };
     let position = drag_event_position(&window_state, dragging_info);
     if send_file_drop_event(window_state, FileDropEvent::Pending { position }) {
-        if is_source_window {
-            NSDragOperationMove
-        } else {
-            NSDragOperationCopy
-        }
+        drop_operation(is_source_window, dragging_info)
     } else {
         NSDragOperationNone
     }
+}
+
+thread_local! {
+    static DROP_MASK: Cell<NSDragOperation> = const { Cell::new(NSDragOperation::MAX) };
+}
+
+/// What the drag in hand lets the drop do. AppKit narrows the source's mask by the keys held
+/// (Option leaves only Copy), so the cursor badge shows a move unless a copy is all that is left.
+fn drop_operation(is_source_window: bool, dragging_info: id) -> NSDragOperation {
+    if is_source_window {
+        return NSDragOperationMove;
+    }
+    let mask: NSDragOperation = unsafe { msg_send![dragging_info, draggingSourceOperationMask] };
+    if mask & NSDragOperationMove != 0 {
+        NSDragOperationMove
+    } else if mask & NSDragOperationGeneric != 0 {
+        NSDragOperationGeneric
+    } else {
+        NSDragOperationCopy
+    }
+}
+
+/// Whether the drop being delivered right now may move what it carries: false while an AppKit drop
+/// whose source allows only a copy (a Mail attachment, Option held) is handled; true otherwise,
+/// including for drags that never left GPUI.
+pub fn drop_allows_move() -> bool {
+    DROP_MASK.get() & (NSDragOperationMove | NSDragOperationGeneric) != 0
 }
 
 extern "C" fn dragging_exited(this: &Object, _: Sel, _: id) {
@@ -3863,7 +3885,11 @@ extern "C" fn dragging_exited(this: &Object, _: Sel, _: id) {
 extern "C" fn perform_drag_operation(this: &Object, _: Sel, dragging_info: id) -> BOOL {
     let window_state = unsafe { get_window_state(this) };
     let position = drag_event_position(&window_state, dragging_info);
-    send_file_drop_event(window_state, FileDropEvent::Submit { position }).to_objc()
+    let mask: NSDragOperation = unsafe { msg_send![dragging_info, draggingSourceOperationMask] };
+    DROP_MASK.set(mask);
+    let taken = send_file_drop_event(window_state, FileDropEvent::Submit { position });
+    DROP_MASK.set(NSDragOperation::MAX);
+    taken.to_objc()
 }
 
 fn external_paths_from_event(dragging_info: *mut Object) -> Option<ExternalPaths> {

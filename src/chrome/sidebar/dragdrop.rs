@@ -87,7 +87,14 @@ fn validate_file_drop(
                 NSOutlineViewDropOnItemIndex as NSInteger,
             )
         };
-        return NSDragOperation::Copy;
+        // A drop on a folder moves; the badge says copy only when that is all the drag allows
+        // (AppKit narrows the mask to Copy while Option is held).
+        let mask = info.draggingSourceOperationMask();
+        return if mask.intersects(NSDragOperation::Move | NSDragOperation::Generic) {
+            NSDragOperation::Move
+        } else {
+            NSDragOperation::Copy
+        };
     }
     if !insertable(&paths) {
         return NSDragOperation::empty();

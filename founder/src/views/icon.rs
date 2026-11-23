@@ -1268,7 +1268,7 @@ impl FinderDemo {
                         if !drag.wandered(window, this.pressed_at) {
                             return;
                         }
-                        this.drop_into(into, &drag.keys(&selected), window, cx);
+                        this.drop_into(into, &drag.keys(&selected), cx);
                         this.icons.dragging = None;
                         cx.notify();
                         return;

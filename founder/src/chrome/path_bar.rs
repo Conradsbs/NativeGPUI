@@ -396,7 +396,7 @@ impl FinderDemo {
             return;
         }
         let keys = grab.keys(&selected);
-        self.drop_into(into, &keys, window, cx);
+        self.drop_into(into, &keys, cx);
         cx.notify();
     }
 

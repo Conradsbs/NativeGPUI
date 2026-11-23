@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -287,7 +286,7 @@ pub(crate) fn drop_lands<D: Grabbed>(
                 }
                 demo.spring = None;
                 demo.pane_drop_hover = false;
-                demo.drop_into(into, &keys, window, cx);
+                demo.drop_into(into, &keys, cx);
                 cx.notify();
             })
             .ok();
@@ -708,7 +707,8 @@ impl FinderDemo {
             .spring
             .take()
             .map_or_else(|| self.here(), |spring| spring.into);
-        if same_pane && self.view == ICON_VIEW && into == self.here() {
+        let duplicate = crate::ops::clipboard::option_held();
+        if same_pane && self.view == ICON_VIEW && into == self.here() && !duplicate {
             return;
         }
         if grab.carries(&selected, &SharedString::new_static(into)) {
@@ -727,10 +727,10 @@ impl FinderDemo {
         if crate::locations::is_location(into) {
             return;
         }
-        if self.view == ICON_VIEW && into == self.here() {
+        if self.view == ICON_VIEW && into == self.here() && !duplicate {
             self.land_icons(&keys, window.mouse_position());
         }
-        self.drop_into(into, &keys, window, cx);
+        self.drop_into(into, &keys, cx);
         cx.notify();
     }
 
@@ -758,7 +758,7 @@ impl FinderDemo {
         if self.view == ICON_VIEW && into == self.here() {
             self.land_icons(&keys, window.mouse_position());
         }
-        self.drop_into(into, &keys, window, cx);
+        self.drop_into(into, &keys, cx);
         cx.notify();
     }
 
@@ -792,14 +792,15 @@ impl FinderDemo {
         self.run_op(op, After::Select, cx);
     }
 
+    /// A drop moves what it carries, wherever it lands; Option held as it lands copies instead
+    /// (a duplicate when it lands in its own folder), as does a source that only offers a copy.
     pub(crate) fn drop_into(
         &mut self,
         into: &'static str,
         keys: &[SharedString],
-        window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let held = window.modifiers();
+        let copy = crate::ops::clipboard::option_held() || !native_gpui::drop_allows_move();
         if crate::remote::is_remote(into) || keys.iter().any(|key| crate::remote::is_remote(key)) {
             let items = keys
                 .iter()
@@ -808,39 +809,43 @@ impl FinderDemo {
                 })
                 .map(|key| PathBuf::from(key.as_ref()))
                 .collect();
-            return self.move_to(items, into, held.alt, cx);
+            return self.move_to(items, into, copy, cx);
         }
-        let into = PathBuf::from(into);
         // A web link dragged from a browser arrives as its URL, not as a file.
-        let items: Vec<PathBuf> = keys
+        let items = keys
             .iter()
             .map(|key| PathBuf::from(key.as_ref()))
-            .filter(|path| path.is_absolute() && path.parent() != Some(into.as_path()))
+            .filter(|path| path.is_absolute())
             .collect();
+        self.transfer_local(items, PathBuf::from(into), copy, cx);
+    }
+
+    /// Moves `items` into `into`, or copies them when `copy` is set or the item can't leave
+    /// where it is (a read-only volume); a copy into the item's own folder duplicates it.
+    pub(crate) fn transfer_local(
+        &mut self,
+        items: Vec<PathBuf>,
+        into: PathBuf,
+        copy: bool,
+        cx: &mut Context<Self>,
+    ) {
         let sorted = cx.background_executor().spawn({
             let into = into.clone();
-            async move {
-                items.into_iter().partition::<Vec<PathBuf>, _>(|path| {
-                    held.alt || (!held.platform && !same_volume(path, &into))
-                })
-            }
+            async move { sort_transfer(items, &into, copy, removable) }
         });
         cx.spawn(async move |this, cx| {
-            let (copies, moves) = sorted.await;
+            let sorted = sorted.await;
             this.update(cx, |this, cx| {
-                if !moves.is_empty() {
-                    let into = into.clone();
-                    this.run_op(Op::Move { items: moves, into }, After::Select, cx);
+                if !sorted.moves.is_empty() {
+                    let items = sorted.moves;
+                    this.run_op(Op::Move { items, into: into.clone() }, After::Select, cx);
                 }
-                if !copies.is_empty() {
-                    this.run_op(
-                        Op::Copy {
-                            items: copies,
-                            into,
-                        },
-                        After::Select,
-                        cx,
-                    );
+                if !sorted.copies.is_empty() {
+                    let items = sorted.copies;
+                    this.run_op(Op::Copy { items, into }, After::Select, cx);
+                }
+                if !sorted.twins.is_empty() {
+                    this.run_op(Op::Duplicate(sorted.twins), After::Select, cx);
                 }
             })
             .ok();
@@ -849,11 +854,36 @@ impl FinderDemo {
     }
 }
 
-fn same_volume(item: &Path, into: &Path) -> bool {
-    match (std::fs::symlink_metadata(item), std::fs::metadata(into)) {
-        (Ok(item), Ok(into)) => item.dev() == into.dev(),
-        _ => false,
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Sorted {
+    moves: Vec<PathBuf>,
+    copies: Vec<PathBuf>,
+    twins: Vec<PathBuf>,
+}
+
+/// Moving an item into its own folder does nothing; copying it there makes a duplicate.
+fn sort_transfer(
+    items: Vec<PathBuf>,
+    into: &Path,
+    copy: bool,
+    removable: impl Fn(&Path) -> bool,
+) -> Sorted {
+    let mut sorted = Sorted::default();
+    for item in items {
+        let home = item.parent() == Some(into);
+        match (copy || !removable(&item), home) {
+            (true, true) if copy => sorted.twins.push(item),
+            (_, true) => {}
+            (true, false) => sorted.copies.push(item),
+            (false, false) => sorted.moves.push(item),
+        }
     }
+    sorted
+}
+
+fn removable(item: &Path) -> bool {
+    let path = objc2_foundation::NSString::from_str(&item.to_string_lossy());
+    objc2_foundation::NSFileManager::defaultManager().isDeletableFileAtPath(&path)
 }
 
 fn trashable(paths: &[PathBuf], trash: Option<&Path>) -> bool {
@@ -865,7 +895,7 @@ fn trashable(paths: &[PathBuf], trash: Option<&Path>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{key_can_drop_into, trashable};
+    use super::{Sorted, key_can_drop_into, sort_transfer, trashable};
     use std::path::{Path, PathBuf};
 
     fn paths(list: &[&str]) -> Vec<PathBuf> {
@@ -893,5 +923,34 @@ mod tests {
             "/Users/me/a.txt",
             crate::locations::AIRDROP
         ));
+    }
+
+    #[test]
+    fn a_drop_moves_unless_option_copies() {
+        let into = Path::new("/Users/me/B");
+        let items = || paths(&["/Users/me/A/x", "/Volumes/D/y", "/Users/me/B/z"]);
+        let moved = sort_transfer(items(), into, false, |_| true);
+        assert_eq!(
+            moved,
+            Sorted {
+                moves: paths(&["/Users/me/A/x", "/Volumes/D/y"]),
+                ..Sorted::default()
+            },
+            "another volume still moves; its own folder is left alone"
+        );
+        let copied = sort_transfer(items(), into, true, |_| true);
+        assert_eq!(
+            copied,
+            Sorted {
+                copies: paths(&["/Users/me/A/x", "/Volumes/D/y"]),
+                twins: paths(&["/Users/me/B/z"]),
+                ..Sorted::default()
+            },
+            "Option copies, and duplicates what is already there"
+        );
+        let stuck = sort_transfer(items(), into, false, |path| !path.starts_with("/Volumes"));
+        assert_eq!(stuck.moves, paths(&["/Users/me/A/x"]));
+        assert_eq!(stuck.copies, paths(&["/Volumes/D/y"]), "a read-only source is copied");
+        assert!(stuck.twins.is_empty());
     }
 }

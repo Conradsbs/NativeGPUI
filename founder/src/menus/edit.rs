@@ -34,10 +34,10 @@ pub(crate) fn rows() -> Vec<MenuCommand> {
         MenuCommand::new("Copy as Link", CopyLink)
             .key("cmd-ctrl-alt-c")
             .option_alternate(),
-        MenuCommand::new("Paste", Paste)
+        MenuCommand::new("Paste", MoveHere)
             .key("cmd-v")
             .edits_text(TextCommand::Paste),
-        MenuCommand::new("Move Items Here", MoveHere)
+        MenuCommand::new("Copy Items Here", Paste)
             .key("cmd-alt-v")
             .option_alternate(),
         MenuCommand::new("Paste Exactly", PasteExactly)
@@ -118,10 +118,11 @@ pub(super) fn enabled(action: &dyn Action, chosen: &Chosen) -> Option<bool> {
         false
     } else if action.partial_eq(&CopyNames) || action.partial_eq(&DeselectAll) {
         chosen.count > 0
-    } else if action.partial_eq(&Paste) || action.partial_eq(&PasteExactly) {
+    } else if action.partial_eq(&Paste)
+        || action.partial_eq(&PasteExactly)
+        || action.partial_eq(&MoveHere)
+    {
         chosen.on_disk && held().files > 0
-    } else if action.partial_eq(&MoveHere) {
-        chosen.on_disk && held().movable
     } else if action.partial_eq(&CopyPath) {
         chosen.count > 0 || chosen.on_disk
     } else {
@@ -156,9 +157,9 @@ pub(super) fn titled(action: &dyn Action, chosen: &Chosen) -> Option<SharedStrin
     } else if action.partial_eq(&Paste) {
         counted(
             held().files,
-            "Paste",
-            || "Paste Item".into(),
-            |count| format!("Paste {count} Items"),
+            "Copy Items Here",
+            || "Copy Item Here".into(),
+            |count| format!("Copy {count} Items Here"),
         )
     } else if action.partial_eq(&PasteExactly) {
         counted(
@@ -168,14 +169,20 @@ pub(super) fn titled(action: &dyn Action, chosen: &Chosen) -> Option<SharedStrin
             |count| format!("Paste {count} Items Exactly"),
         )
     } else if action.partial_eq(&MoveHere) {
-        let held = held();
-        match (held.movable, held.files) {
-            (false, _) => "Move Items Here".into(),
-            (true, 1) => "Move Item Here".into(),
-            (true, count) => format!("Move {count} Items Here").into(),
-        }
+        move_title(held())
     } else {
         return None;
     };
     Some(title)
+}
+
+/// ⌘V moves what was copied here; files another app put on the clipboard are pasted as copies.
+pub(crate) fn move_title(held: crate::ops::clipboard::Held) -> SharedString {
+    match (held.files, held.movable) {
+        (0, _) => "Paste".into(),
+        (1, true) => "Move Item Here".into(),
+        (count, true) => format!("Move {count} Items Here").into(),
+        (1, false) => "Paste Item".into(),
+        (count, false) => format!("Paste {count} Items").into(),
+    }
 }

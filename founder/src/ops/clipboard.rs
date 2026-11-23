@@ -7,7 +7,7 @@ use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_app_kit::{
-    NSPasteboard, NSPasteboardItem, NSPasteboardTypeFileURL, NSPasteboardTypeString,
+    NSEvent, NSEventModifierFlags, NSPasteboard, NSPasteboardItem, NSPasteboardTypeFileURL, NSPasteboardTypeString,
     NSPasteboardWriting,
 };
 use objc2_foundation::{NSArray, NSString, NSURL};
@@ -35,6 +35,7 @@ const FINDER_NODES: &str = "com.apple.finder.noderef";
 const SERVER_ITEMS: &str = "dev.cafekery.founder.sftp";
 
 thread_local! {
+    static PASTED: Cell<Option<(isize, Vec<PathBuf>)>> = const { Cell::new(None) };
     static OWN_CHANGE: Cell<isize> = const { Cell::new(-1) };
     static HELD: Cell<(isize, Held)> = const {
         Cell::new((
@@ -99,19 +100,8 @@ impl FinderDemo {
             OWN_CHANGE.set(board.changeCount());
             return;
         }
-        let items: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> =
-            std::iter::once(ProtocolObject::from_retained(text))
-                .chain(keys.iter().map(|key| {
-                    ProtocolObject::from_retained(NSURL::fileURLWithPath(&NSString::from_str(key)))
-                }))
-                .collect();
-        let board = NSPasteboard::generalPasteboard();
-        board.clearContents();
-        board.writeObjects(&NSArray::from_retained_slice(&items));
-        if let Some(first) = keys.first() {
-            crate::icon_well::promise_icon(&board, std::path::Path::new(&**first));
-        }
-        OWN_CHANGE.set(board.changeCount());
+        let paths: Vec<PathBuf> = keys.iter().map(|key| PathBuf::from(key.as_ref())).collect();
+        write_files(&paths, &text);
     }
 
     pub(crate) fn copy_pathnames(&mut self, cx: &mut Context<Self>) {
@@ -132,6 +122,8 @@ impl FinderDemo {
         self.paste_into(PathBuf::from(self.target()), how, cx);
     }
 
+    /// ⌘V moves what was copied, ⌥⌘V copies it (a duplicate in its own folder). Files another
+    /// app put on the clipboard (a Mail attachment) are copied either way.
     pub(crate) fn paste_into(&mut self, into: PathBuf, how: Pasting, cx: &mut Context<Self>) {
         if !into.is_absolute() && !crate::remote::is_remote(&into.to_string_lossy()) {
             return;
@@ -140,13 +132,90 @@ impl FinderDemo {
         if items.is_empty() {
             return;
         }
-        let op = match how {
-            Pasting::Exactly => Op::CopyExactly { items, into },
-            Pasting::Move => Op::Move { items, into },
-            Pasting::Copy => Op::Copy { items, into },
+        let how = match how {
+            Pasting::Move if !held().movable => Pasting::Copy,
+            how => how,
         };
-        self.run_op(op, After::Select, cx);
+        let remote = crate::remote::is_remote(&into.to_string_lossy())
+            || items
+                .iter()
+                .any(|item| crate::remote::is_remote(&item.to_string_lossy()));
+        match how {
+            Pasting::Exactly => {
+                self.run_op(Op::CopyExactly { items, into }, After::Select, cx);
+            }
+            Pasting::Move | Pasting::Copy if remote => {
+                let into = crate::data::intern_path(&into);
+                self.move_to(items, into, how == Pasting::Copy, cx);
+            }
+            Pasting::Move => {
+                PASTED.set(Some((NSPasteboard::generalPasteboard().changeCount(), items.clone())));
+                self.transfer_local(items, into, false, cx);
+            }
+            Pasting::Copy => self.transfer_local(items, into, true, cx),
+        }
     }
+}
+
+/// After ⌘V moved the copied files, the clipboard follows them, so another ⌘V moves them on
+/// instead of naming files that are gone.
+pub(crate) fn moved(items: &[PathBuf], results: &[PathBuf]) {
+    let board = NSPasteboard::generalPasteboard();
+    let Some((at, mut pasted)) = PASTED.take() else {
+        return;
+    };
+    if at != board.changeCount() || items.len() != results.len() {
+        PASTED.set(Some((at, pasted)));
+        return;
+    }
+    let mut hit = false;
+    for (item, result) in items.iter().zip(results) {
+        if let Some(slot) = pasted.iter_mut().find(|slot| *slot == item) {
+            *slot = result.clone();
+            hit = true;
+        }
+    }
+    if !hit {
+        PASTED.set(Some((at, pasted)));
+        return;
+    }
+    let names: Vec<String> = pasted
+        .iter()
+        .filter_map(|path| path.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    write_files(&pasted, &NSString::from_str(&names.join("\n")));
+    PASTED.set(Some((board.changeCount(), pasted)));
+}
+
+/// One pasteboard item per file, as Finder writes them. The names ride on the first file's item
+/// for text fields; a separate text item is what made Finder paste a text clipping.
+fn write_files(paths: &[PathBuf], names: &NSString) {
+    let file_url = unsafe { NSPasteboardTypeFileURL };
+    let items: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = paths
+        .iter()
+        .enumerate()
+        .filter_map(|(at, path)| {
+            let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+            let item = NSPasteboardItem::new();
+            item.setString_forType(&*url.absoluteString()?, file_url);
+            if at == 0 {
+                item.setString_forType(names, unsafe { NSPasteboardTypeString });
+            }
+            Some(ProtocolObject::from_retained(item))
+        })
+        .collect();
+    let board = NSPasteboard::generalPasteboard();
+    board.clearContents();
+    board.writeObjects(&NSArray::from_retained_slice(&items));
+    if let Some(first) = paths.first() {
+        crate::icon_well::promise_icon(&board, first);
+    }
+    OWN_CHANGE.set(board.changeCount());
+}
+
+pub(crate) fn option_held() -> bool {
+    NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Option)
 }
 
 pub(crate) fn read_pasteboard() -> Vec<PathBuf> {

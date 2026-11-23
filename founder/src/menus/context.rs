@@ -442,10 +442,20 @@ fn tag_swatches(carried: &[Vec<RowTag>]) -> Vec<(Hsla, String)> {
 }
 
 fn paste_rows(menu: &mut Menu, into: &'static str) {
+    let held = crate::ops::clipboard::held();
     menu.item(
-        MenuEntry::item("Paste Item"),
-        Act::Paste(into, Pasting::Copy),
+        MenuEntry::item(super::edit::move_title(held).as_ref()),
+        Act::Paste(into, Pasting::Move),
     );
+    let option = Modifiers {
+        alt: true,
+        ..Modifiers::default()
+    };
+    let copy = match held.files {
+        1 => "Copy Item Here".to_owned(),
+        count => format!("Copy {count} Items Here"),
+    };
+    menu.item(alternate(&copy, option), Act::Paste(into, Pasting::Copy));
     menu.item(
         exactly("Paste Item Exactly"),
         Act::Paste(into, Pasting::Exactly),

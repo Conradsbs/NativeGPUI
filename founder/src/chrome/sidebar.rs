@@ -1040,7 +1040,7 @@ impl FinderDemo {
             this.reorder(moved);
             reload_sidebars(cx);
         }));
-        sidebar.on_drop_paths(cx.listener(|this, dropped: &SidebarDrop, window, cx| {
+        sidebar.on_drop_paths(cx.listener(|this, dropped: &SidebarDrop, _, cx| {
             match dropped.onto.as_deref() {
                 Some(onto) if onto.starts_with("tag:") => {
                     this.tag_dropped(&onto["tag:".len()..], &dropped.paths, cx)
@@ -1054,7 +1054,7 @@ impl FinderDemo {
                         .iter()
                         .map(|path| SharedString::from(path.to_string_lossy().into_owned()))
                         .collect();
-                    this.drop_into(intern(onto), &keys, window, cx);
+                    this.drop_into(intern(onto), &keys, cx);
                 }
                 None => this.pin(dropped, cx),
             }
