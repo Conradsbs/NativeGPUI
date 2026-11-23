@@ -49,6 +49,8 @@ impl Render for FinderDemo {
     #[allow(refining_impl_trait)]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         crate::latency::drawn(window, self.folders.get(self.here()).map_or(0, |folder| folder.rows.len()));
+        // Folders, tabs, views and sizes change through a new frame.
+        crate::keep::touch(cx);
         if self.in_pane {
             return self.render_pane(window, cx);
         }

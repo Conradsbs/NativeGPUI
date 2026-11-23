@@ -251,6 +251,8 @@ fn finder_window(
                 })
                 .detach();
                 preview::close_with_finder(window, cx);
+                // A moved window draws no new frame.
+                cx.observe_window_bounds(window, |_, _, cx| keep::touch(cx)).detach();
                 let owner = cx.entity_id();
                 cx.on_release(move |_, _| crate::remote::leave(owner))
                     .detach();

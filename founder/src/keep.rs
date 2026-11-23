@@ -1,6 +1,13 @@
-use std::cell::Cell;
+//! The windows come back as they were when the app quit: each window's
+//! frame, view, tabs and split. The session is kept current while the app
+//! runs (so a logout or restart that ends the app without a quit keeps it
+//! too), which also forgets a window as soon as it closes. Quit's ⌥
+//! alternate, "Quit and Close All Windows", forgets them all.
+
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::ptr::NonNull;
+use std::time::Duration;
 
 use block2::StackBlock;
 use gpui::{AnyWindowHandle, App, Bounds, WindowBounds, point, px, size};
@@ -21,13 +28,24 @@ use crate::finder_window;
 use crate::navigate::browser_windows;
 
 const KEPT: &str = "ng.finder.kept";
+const ALWAYS_KEEPS: &str = "NSQuitAlwaysKeepsWindows";
+/// Changes closer together than this are kept once.
+const SETTLE: Duration = Duration::from_millis(800);
 
 thread_local! {
     static QUIT_ALTERNATE: Cell<Option<bool>> = const { Cell::new(None) };
+    /// A keep is already waiting out `SETTLE`.
+    static PENDING: Cell<bool> = const { Cell::new(false) };
+    /// The app is quitting: what it kept then is final.
+    static QUITTING: Cell<bool> = const { Cell::new(false) };
+    /// The lines last kept, so an unchanged session writes nothing.
+    static WRITTEN: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
 }
 
 struct Kept {
     group: usize,
+    /// A split's right side: its share of the width, and whether it was the side in use.
+    right: Option<(f32, bool)>,
     selected: bool,
     view: usize,
     bounds: WindowBounds,
@@ -35,11 +53,37 @@ struct Kept {
 }
 
 /// AppKit's own launch restore would order a reopened tab's host window back in beside its group.
+/// Quitting keeps the windows whatever System Settings says for other apps,
+/// so Quit's ⌥ alternate reads "Quit and Close All Windows".
 pub(crate) fn skip_appkit_restore() {
     let key = NSString::from_str("ApplePersistenceIgnoreState");
     let yes = NSNumber::new_bool(true);
     let ignore = NSDictionary::from_slices(&[&*key], &[&*yes as &AnyObject]);
-    unsafe { defaults().registerDefaults(&ignore) };
+    let defaults = defaults();
+    unsafe { defaults.registerDefaults(&ignore) };
+    // The app's own domain, above the global one System Settings writes.
+    let always = NSString::from_str(ALWAYS_KEEPS);
+    if !defaults.boolForKey(&always) {
+        defaults.setBool_forKey(true, &always);
+    }
+}
+
+/// Something a session is made of may have changed: keep the windows as they
+/// are once changes settle.
+pub(crate) fn touch(cx: &mut App) {
+    if PENDING.replace(true) || QUITTING.get() {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(SETTLE).await;
+        cx.update(|cx| {
+            PENDING.set(false);
+            if !QUITTING.get() {
+                save(cx);
+            }
+        });
+    })
+    .detach();
 }
 
 /// Quit's ⌥ alternate, added by AppKit, inverts `NSQuitAlwaysKeepsWindows` and sends `terminate:`.
@@ -72,14 +116,18 @@ pub(crate) fn follow_quit(cx: &mut App) {
         };
         std::mem::forget(observer);
     }
+    // A closed window is forgotten.
+    cx.on_window_closed(|cx, _| touch(cx)).detach();
     cx.on_app_quit(|cx| {
         crate::shared_selection::clear();
-        let always = defaults().boolForKey(&NSString::from_str("NSQuitAlwaysKeepsWindows"));
+        QUITTING.set(true);
+        let always = defaults().boolForKey(&NSString::from_str(ALWAYS_KEEPS));
         if always != QUIT_ALTERNATE.get().unwrap_or(false) {
             save(cx);
         } else {
             clear();
         }
+        defaults().synchronize();
         async {}
     })
     .detach();
@@ -113,14 +161,24 @@ pub(crate) fn reopen(cx: &mut App) -> bool {
         return false;
     }
     // One window per group, its lines its tabs (older launches kept one line
-    // per AppKit window tab, which come back as tabs the same way).
+    // per AppKit window tab, which come back as tabs the same way); a split's
+    // right side's lines follow its left side's.
     let mut fronts: Vec<AnyWindowHandle> = Vec::new();
-    for group in groups.iter().rev() {
+    for group in groups.into_iter().rev() {
         let bounds = group[0].bounds;
-        let active = group.iter().position(|kept| kept.selected).unwrap_or(0);
-        let handle = finder_window(group[active].folder, bounds, false, true, cx);
-        let tabs: Vec<PaneTab> = group.iter().map(|kept| PaneTab::fresh(kept.folder)).collect();
-        let view = group[active].view;
+        let (mut left, mut right): (Vec<Kept>, Vec<Kept>) =
+            group.into_iter().partition(|kept| kept.right.is_none());
+        if left.is_empty() {
+            std::mem::swap(&mut left, &mut right);
+        }
+        let side = |tabs: &[Kept]| {
+            let active = tabs.iter().position(|kept| kept.selected).unwrap_or(0);
+            let shown: Vec<PaneTab> = tabs.iter().map(|kept| PaneTab::fresh(kept.folder)).collect();
+            (shown, active, tabs[active].view, tabs[active].folder)
+        };
+        let (tabs, active, view, folder) = side(&left);
+        let split = (!right.is_empty()).then(|| (side(&right), right[0].right.unwrap_or((0.5, false))));
+        let handle = finder_window(folder, bounds, false, true, cx);
         handle
             .update(cx, |demo, window, cx| {
                 if demo.view != view {
@@ -129,6 +187,32 @@ pub(crate) fn reopen(cx: &mut App) -> bool {
                 if tabs.len() > 1 {
                     demo.take_tabs(tabs, active, window, cx);
                 }
+                let Some(((tabs, active, view, _), (share, in_use))) = split else {
+                    return;
+                };
+                demo.toggle_split(window, cx);
+                let Some(peer) = demo.peer.clone() else {
+                    return;
+                };
+                peer.update(cx, |pane, cx| {
+                    if pane.view != view {
+                        pane.browse_as(view, window, cx);
+                    }
+                    pane.take_tabs(tabs, active, window, cx);
+                });
+                demo.peer_frac = share.clamp(0.1, 0.9);
+                // The side in use takes the focus (the new pane would keep it otherwise).
+                if in_use {
+                    // Not `activate_pane` on the pane: it updates this host, leased here.
+                    demo.peer_active = true;
+                    let focus = peer.read(cx).focus.clone();
+                    window.focus(&focus, cx);
+                } else {
+                    demo.activate_pane(window, cx);
+                }
+                // The pane titled the window for its own folder on arrival;
+                // the next frame names the side in use.
+                demo.titled.clear();
             })
             .ok();
         fronts.push(handle.into());
@@ -149,44 +233,78 @@ pub(crate) fn reopen(cx: &mut App) -> bool {
 }
 
 fn save(cx: &mut App) {
-    // Front to back: each window a group, each of its tabs a line.
+    // Front to back: each window a group, each of its tabs a line, a split's
+    // right side's tabs after its left side's, their group marked
+    // `r<share>` (`R<share>` when that side was in use).
     let mut lines = Vec::new();
     for (group, handle) in browser_windows(cx).into_iter().enumerate() {
-        let read = handle.update(cx, |demo, window, _| {
+        let read = handle.update(cx, |demo, window, cx| {
             let (state, bounds) = match window.window_bounds() {
                 WindowBounds::Windowed(bounds) => ("w", bounds),
                 WindowBounds::Maximized(bounds) => ("m", bounds),
                 WindowBounds::Fullscreen(bounds) => ("f", bounds),
             };
+            let line = |group: &str, selected: bool, view: usize, folder: &str| {
+                format!(
+                    "{group}\t{}\t{view}\t{state}\t{}\t{}\t{}\t{}\t{folder}",
+                    u8::from(selected),
+                    f32::from(bounds.origin.x),
+                    f32::from(bounds.origin.y),
+                    f32::from(bounds.size.width),
+                    f32::from(bounds.size.height),
+                )
+            };
             let (tabs, active) = demo.kept_tabs();
-            tabs.into_iter()
-                .enumerate()
-                .map(|(index, folder)| {
-                    format!(
-                        "{group}\t{}\t{}\t{state}\t{}\t{}\t{}\t{}\t{folder}",
-                        u8::from(index == active),
-                        demo.view,
-                        f32::from(bounds.origin.x),
-                        f32::from(bounds.origin.y),
-                        f32::from(bounds.size.width),
-                        f32::from(bounds.size.height),
-                    )
-                })
-                .collect::<Vec<_>>()
+            let mut lines: Vec<String> = (tabs.into_iter().enumerate())
+                .map(|(index, folder)| line(&group.to_string(), index == active, demo.view, folder))
+                .collect();
+            if let Some(peer) = demo.peer.clone() {
+                let side = format!(
+                    "{group}{}{}",
+                    if demo.peer_active { 'R' } else { 'r' },
+                    demo.split_target()
+                );
+                let (tabs, active, view) = peer.update(cx, |pane, _| {
+                    let (tabs, active) = pane.kept_tabs();
+                    (tabs, active, pane.view)
+                });
+                lines.extend(
+                    (tabs.into_iter().enumerate())
+                        .map(|(index, folder)| line(&side, index == active, view, folder)),
+                );
+            }
+            lines
         });
         lines.extend(read.unwrap_or_default());
     }
-    let lines: Vec<_> = lines.iter().map(|line| NSString::from_str(line)).collect();
-    let lines = NSArray::from_retained_slice(&lines);
+    let unchanged = WRITTEN.with_borrow(|written| written.as_ref() == Some(&lines));
+    if unchanged {
+        return;
+    }
     let defaults = defaults();
-    unsafe { defaults.setObject_forKey(Some(&lines), &NSString::from_str(KEPT)) };
-    defaults.synchronize();
+    if lines.is_empty() {
+        // No window left: the next launch opens a new one.
+        defaults.removeObjectForKey(&NSString::from_str(KEPT));
+    } else {
+        let kept: Vec<_> = lines.iter().map(|line| NSString::from_str(line)).collect();
+        let kept = NSArray::from_retained_slice(&kept);
+        unsafe { defaults.setObject_forKey(Some(&kept), &NSString::from_str(KEPT)) };
+    }
+    WRITTEN.set(Some(lines));
 }
 
 fn parse(line: &str) -> Option<Kept> {
     let mut fields = line.splitn(9, '\t');
     let mut next = || fields.next();
-    let group = next()?.parse().ok()?;
+    let group = next()?;
+    let (group, right) = match group.find(['r', 'R']) {
+        Some(at) => {
+            let share = group[at + 1..].parse::<f32>().ok().filter(|share| share.is_finite())?;
+            (&group[..at], Some((share, group[at..].starts_with('R'))))
+        }
+        None => (group, None),
+    };
+    let group = group.parse().ok()?;
     let selected = next()? == "1";
     let view = next()?.parse().ok()?;
     let state = next()?;
@@ -202,6 +320,7 @@ fn parse(line: &str) -> Option<Kept> {
     };
     Some(Kept {
         group,
+        right,
         selected,
         view,
         bounds,
@@ -213,4 +332,5 @@ fn clear() {
     let defaults = defaults();
     defaults.removeObjectForKey(&NSString::from_str(KEPT));
     defaults.synchronize();
+    WRITTEN.set(None);
 }
