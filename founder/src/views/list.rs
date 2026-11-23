@@ -17,7 +17,9 @@ use native_gpui::tokens::{self, Appearance, SystemColor};
 
 use crate::app::FinderDemo;
 use crate::art::{Anchor, Art, art_at, list_art, marked, small_glyph};
-use crate::data::{Column, Line, Row, date_style, intern, kind_text, list_date, today};
+use crate::data::{
+    Column, Line, Row, date_style, intern, kind_text, list_date, minute_tick, today,
+};
 use crate::dragdrop::{RowDrag, RowGhost, flashed};
 use crate::elastic::{shifted, stretching};
 use crate::listing::Slot;
@@ -191,6 +193,7 @@ struct Look {
     columns: Vec<ColumnSpec>,
     bleed: bool,
     day: f64,
+    minute: u64,
 }
 
 struct Marks {
@@ -475,6 +478,7 @@ impl FinderDemo {
             columns: self.shown_columns(),
             bleed: self.list_bleeds(),
             day: today(),
+            minute: minute_tick(),
         });
         let marks = Marks {
             selected: self.selected.snapshot(),

@@ -58,6 +58,12 @@ thread_local! {
     static DAYS: Cell<[f64; 6]> = const { Cell::new([0.; 6]) };
     // When the soonest "minutes ago" on screen next changes its count.
     static NEXT_MINUTE: Cell<f64> = const { Cell::new(f64::INFINITY) };
+    static MINUTE_TICK: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Counts the moments a "minutes ago" on screen changed; views that cache rows key on it.
+pub(crate) fn minute_tick() -> u64 {
+    MINUTE_TICK.get()
 }
 
 /// Nothing on screen asks for a date again when the day or the time zone changes under it.
@@ -110,6 +116,7 @@ pub(crate) fn follow_clock(cx: &mut App) {
                 Some(count) => seen = count,
                 None => {
                     NEXT_MINUTE.set(f64::INFINITY);
+                    MINUTE_TICK.set(MINUTE_TICK.get() + 1);
                     cx.update(|cx| crate::settings::each_window(cx, |_, cx| cx.notify()));
                 }
             }
