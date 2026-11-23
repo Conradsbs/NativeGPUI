@@ -675,6 +675,7 @@ impl Render for GoPanel {
                         .child(list),
                 ),
         )
+        .hide_traffic_lights()
     }
 }
 

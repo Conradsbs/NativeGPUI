@@ -480,5 +480,6 @@ impl Render for ServerForm {
                         ),
                 ),
         )
+        .hide_traffic_lights()
     }
 }

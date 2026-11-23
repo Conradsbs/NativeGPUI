@@ -18,6 +18,7 @@ use objc2_foundation::{NSAttributedString, NSBundle, NSDictionary, NSString};
 use crate::app::FinderDemo;
 use crate::data::{Line, folder_artwork, icloud_drive, is_volume_root, split_key};
 use crate::dragdrop::{CrumbGhost, Grabbed, RowDrag};
+use crate::views::icon::TileDrag;
 use crate::locations::{SHARED, is_location};
 use crate::menus;
 use crate::palette::Palette;
@@ -118,14 +119,28 @@ fn takes_drop<D: Grabbed + 'static>(
     into: &'static str,
     cx: &mut Context<FinderDemo>,
 ) -> Stateful<Div> {
+    let this = cx.entity().downgrade();
     crumb
-        .on_drag_move(cx.listener(move |this, event: &DragMoveEvent<D>, _, cx| {
-            let over = event.bounds.contains(&event.event.position)
-                && !event
-                    .drag(cx)
-                    .carries(&this.selected.snapshot(), &into.into());
-            this.lit_crumb(index, over, cx);
-        }))
+        .on_drag_move(move |event: &DragMoveEvent<D>, _, cx| {
+            let inside = event.bounds.contains(&event.event.position);
+            if !inside {
+                let active = this
+                    .upgrade()
+                    .is_some_and(|demo| demo.read(cx).crumb_drop == Some(index));
+                if !active {
+                    return;
+                }
+                this.update(cx, |demo, cx| demo.lit_crumb(index, false, cx))
+                    .ok();
+                return;
+            }
+            this.update(cx, |demo, cx| {
+                let (selected, _, _) = demo.drag_source_state(event.drag(cx), cx);
+                let over = !event.drag(cx).carries(&selected, &into.into());
+                demo.lit_crumb(index, over, cx);
+            })
+            .ok();
+        })
         .on_drop(cx.listener(move |this, grab: &D, window: &mut Window, cx| {
             this.crumb_dropped(into, grab, window, cx);
         }))
@@ -301,11 +316,13 @@ impl FinderDemo {
             }
             .filter(|key| key.starts_with('/') || crate::remote::is_remote(key));
             let (name, fill, ink) = (crumb.clone(), palette.selection, palette.selection_text);
+            let from = cx.entity().downgrade();
             let segment = segment.when_some(grabs, |crumb_row, key| {
-                crumb_row.on_drag(RowDrag { key }, move |_, _, _, cx| {
+                crumb_row.on_drag(RowDrag { key, from }, move |_, _, _, cx| {
                     let name = name.clone();
+                    let icon = kind.and_then(|kind| crate::icons::icon(kind, CRUMB_ART));
                     cx.new(|_| CrumbGhost {
-                        kind,
+                        icon,
                         name,
                         fill,
                         ink,
@@ -323,6 +340,7 @@ impl FinderDemo {
                         }
                     }));
                 let crumb_row = takes_drop::<RowDrag>(crumb_row, index, id, cx);
+                let crumb_row = takes_drop::<TileDrag>(crumb_row, index, id, cx);
                 takes_drop::<ExternalPaths>(crumb_row, index, id, cx)
             });
             trail = trail.child(match target {
@@ -373,8 +391,8 @@ impl FinderDemo {
         cx: &mut Context<Self>,
     ) {
         self.crumb_drop = None;
-        let selected = self.selected.snapshot();
-        if !grab.wandered(window, self.pressed_at) || grab.carries(&selected, &into.into()) {
+        let (selected, pressed_at, _) = self.drag_source_state(grab, cx);
+        if !grab.wandered(window, pressed_at) || grab.carries(&selected, &into.into()) {
             return;
         }
         let keys = grab.keys(&selected);

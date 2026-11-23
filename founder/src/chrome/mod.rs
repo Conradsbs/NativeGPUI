@@ -1,5 +1,6 @@
 pub(crate) mod connect;
 pub(crate) mod criteria_bar;
+pub(crate) mod drive_banner;
 pub(crate) mod path_bar;
 pub(crate) mod pane_tabs;
 pub(crate) mod pathname;

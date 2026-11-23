@@ -6,15 +6,16 @@ use std::time::{Duration, Instant};
 
 use finder_fs::ops::Op;
 use gpui::{
-    AnyElement, App, Div, DragMoveEvent, ExternalPaths, Hsla, Pixels, Point, SharedString,
-    Stateful, WeakEntity, Window, div, prelude::*, px,
+    App, Div, DragMoveEvent, ExternalPaths, Hsla, Pixels, Point, SharedString, Stateful, Task,
+    WeakEntity, Window, div, prelude::*, px,
 };
-use native_gpui::tokens::{self, FileType};
+use native_gpui::tokens::{self, Symbol};
 use objc2_foundation::{NSNumber, NSString, NSUserDefaults};
 
 use crate::app::FinderDemo;
-use crate::chrome::path_bar::{CRUMB_ART, CRUMB_ICON, ICON_LEAD, LABEL_INSET, LABEL_LEAD, PATH_H};
-use crate::data::{Line, Row, split_key};
+use crate::art::Art;
+use crate::chrome::path_bar::{CRUMB_ICON, ICON_LEAD, LABEL_INSET, LABEL_LEAD, PATH_H};
+use crate::data::{Line, split_key};
 use crate::ops::After;
 use crate::view::{COLUMN_VIEW, ICON_VIEW};
 use crate::views::list::TWIST_W;
@@ -37,33 +38,60 @@ const GHOST_RADIUS: f32 = 4.;
 #[derive(Clone)]
 pub(crate) struct RowDrag {
     pub(crate) key: SharedString,
+    pub(crate) from: WeakEntity<FinderDemo>,
 }
 
 /// Marker for the split view's divider drag; carries no files.
 pub(crate) struct SplitDrag;
 
 pub(crate) trait Grabbed: 'static {
+    fn source(&self) -> Option<&WeakEntity<FinderDemo>> {
+        None
+    }
     fn carries(&self, selected: &HashSet<SharedString>, key: &SharedString) -> bool;
+    fn can_drop_into(&self, selected: &HashSet<SharedString>, into: &str) -> bool;
     fn keys(&self, selected: &HashSet<SharedString>) -> Vec<SharedString>;
     fn wandered(&self, window: &Window, pressed_at: Point<Pixels>) -> bool;
 }
 
+fn key_can_drop_into(key: &str, into: &str) -> bool {
+    split_key(key).is_some_and(|(dir, _)| dir != into)
+        || (into == crate::locations::AIRDROP && Path::new(key).is_absolute())
+}
+
 pub(crate) trait KeyDrag: 'static {
     fn key(&self) -> &SharedString;
+    fn from(&self) -> &WeakEntity<FinderDemo>;
 }
 
 impl KeyDrag for RowDrag {
     fn key(&self) -> &SharedString {
         &self.key
     }
+
+    fn from(&self) -> &WeakEntity<FinderDemo> {
+        &self.from
+    }
 }
 
 impl<D: KeyDrag> Grabbed for D {
+    fn source(&self) -> Option<&WeakEntity<FinderDemo>> {
+        Some(self.from())
+    }
+
     fn carries(&self, selected: &HashSet<SharedString>, key: &SharedString) -> bool {
         if selected.contains(self.key()) {
             selected.iter().any(|held| under(key, held))
         } else {
             under(key, self.key())
+        }
+    }
+
+    fn can_drop_into(&self, selected: &HashSet<SharedString>, into: &str) -> bool {
+        if selected.contains(self.key()) {
+            selected.iter().any(|key| key_can_drop_into(key, into))
+        } else {
+            key_can_drop_into(self.key(), into)
         }
     }
 
@@ -84,6 +112,13 @@ impl Grabbed for ExternalPaths {
     fn carries(&self, _: &HashSet<SharedString>, key: &SharedString) -> bool {
         let key = Path::new(key.as_ref());
         self.paths().iter().any(|held| key.starts_with(held))
+    }
+
+    fn can_drop_into(&self, _: &HashSet<SharedString>, into: &str) -> bool {
+        self.paths().iter().any(|path| {
+            let key = path.to_string_lossy();
+            key_can_drop_into(&key, into)
+        })
     }
 
     fn keys(&self, _: &HashSet<SharedString>) -> Vec<SharedString> {
@@ -117,9 +152,27 @@ pub(crate) fn flashed(fill: Hsla) -> Hsla {
     }
 }
 
-fn carried(this: &WeakEntity<FinderDemo>, cx: &App) -> Arc<HashSet<SharedString>> {
-    this.upgrade()
+pub(crate) fn carried_for<D: Grabbed>(
+    grab: &D,
+    fallback: &WeakEntity<FinderDemo>,
+    cx: &App,
+) -> Arc<HashSet<SharedString>> {
+    grab.source()
+        .unwrap_or(fallback)
+        .upgrade()
         .map(|demo| demo.read(cx).selected.snapshot())
+        .unwrap_or_default()
+}
+
+pub(crate) fn pressed_at_for<D: Grabbed>(
+    grab: &D,
+    fallback: &WeakEntity<FinderDemo>,
+    cx: &App,
+) -> Point<Pixels> {
+    grab.source()
+        .unwrap_or(fallback)
+        .upgrade()
+        .map(|demo| demo.read(cx).pressed_at)
         .unwrap_or_default()
 }
 
@@ -132,17 +185,38 @@ pub(crate) fn drop_hover<D: Grabbed>(
 ) -> Stateful<Div> {
     target.on_drag_move(move |event: &DragMoveEvent<D>, _, cx| {
         let at = event.event.position;
-        let over = (event.bounds.contains(&at)
-            && !event.drag(cx).carries(&carried(&this, cx), &key))
-        .then(|| match band {
-            Some((twist, name)) => {
-                let twist = event.bounds.left() + px(twist);
-                (at.x > twist - px(TWIST_W) && at.x <= event.bounds.left() + px(name))
-                    .then(|| at.x <= twist)
+        let inside = event.bounds.contains(&at);
+        if !inside {
+            let active = this
+                .upgrade()
+                .is_some_and(|demo| demo.read(cx).drop_row() == Some(&key));
+            if !active {
+                return;
             }
-            None => Some(false),
-        })
-        .flatten();
+            this.update(cx, |demo: &mut FinderDemo, cx| {
+                demo.hover_folder(&key, into, None, cx);
+            })
+            .ok();
+            return;
+        }
+        let selected = carried_for(event.drag(cx), &this, cx);
+        let over = (!event.drag(cx).carries(&selected, &key))
+            .then(|| match band {
+                Some((twist, name)) => {
+                    let twist = event.bounds.left() + px(twist);
+                    (at.x > twist - px(TWIST_W) && at.x <= event.bounds.left() + px(name))
+                        .then(|| at.x <= twist)
+                }
+                None => Some(false),
+            })
+            .flatten();
+        if over.is_none()
+            && !this
+                .upgrade()
+                .is_some_and(|demo| demo.read(cx).drop_row() == Some(&key))
+        {
+            return;
+        }
         this.update(cx, |demo: &mut FinderDemo, cx| {
             let over = over.filter(|_| !demo.beneath_pane(at));
             demo.hover_folder(&key, into, over, cx);
@@ -158,28 +232,61 @@ pub(crate) fn drop_lands<D: Grabbed>(
     lit: Lit,
     this: WeakEntity<FinderDemo>,
 ) -> Stateful<Div> {
-    target
-        .drag_over::<D>({
+    let target = match lit {
+        Lit::Outline(edge) => target.drag_over::<D>({
             let key = key.clone();
             let this = this.clone();
-            move |style, grab: &D, _, cx| match lit {
-                Lit::Outline(edge) if !grab.carries(&carried(&this, cx), &key) => {
+            move |style, grab: &D, _, cx| {
+                if !grab.carries(&carried_for(grab, &this, cx), &key) {
                     style.border_color(edge)
+                } else {
+                    style
                 }
-                _ => style,
+            }
+        }),
+        Lit::Drawn => target,
+    };
+    target
+        .can_drop({
+            let key = key.clone();
+            let this = this.clone();
+            move |value, window, cx| {
+                let Some(grab) = value.downcast_ref::<D>() else {
+                    return true;
+                };
+                let selected = carried_for(grab, &this, cx);
+                if grab.carries(&selected, &key) {
+                    return false;
+                }
+                if matches!(lit, Lit::Drawn) {
+                    let hovered = this
+                        .upgrade()
+                        .is_some_and(|demo| demo.read(cx).drop_row() == Some(&key));
+                    if !hovered {
+                        return false;
+                    }
+                }
+                let pressed_at = pressed_at_for(grab, &this, cx);
+                grab.wandered(window, pressed_at)
             }
         })
         .on_drop(move |grab: &D, window: &mut Window, cx| {
-            let carried = carried(&this, cx);
+            let carried = carried_for(grab, &this, cx);
             if grab.carries(&carried, &key) {
+                return;
+            }
+            let pressed_at = pressed_at_for(grab, &this, cx);
+            if !grab.wandered(window, pressed_at) {
                 return;
             }
             let keys = grab.keys(&carried);
             this.update(cx, |demo: &mut FinderDemo, cx| {
                 let elsewhere = matches!(lit, Lit::Drawn) && demo.drop_row() != Some(&key);
-                if elsewhere || !grab.wandered(window, demo.pressed_at) {
+                if elsewhere {
                     return;
                 }
+                demo.spring = None;
+                demo.pane_drop_hover = false;
                 demo.drop_into(into, &keys, window, cx);
                 cx.notify();
             })
@@ -206,6 +313,7 @@ pub(crate) struct Spring {
     since: Instant,
     forced: bool,
     spent: bool,
+    timer: Option<Task<()>>,
 }
 
 impl Spring {
@@ -220,6 +328,20 @@ impl Spring {
     fn flash(&self) -> Option<u32> {
         let held = self.since.elapsed().checked_sub(self.delay()?)?;
         Some((held.as_millis() / FLASH.as_millis()) as u32)
+    }
+
+    fn next_wake(&self) -> Option<Duration> {
+        let delay = self.delay()?;
+        let elapsed = self.since.elapsed();
+        if let Some(wait) = delay.checked_sub(elapsed) {
+            return Some(wait);
+        }
+        let flash = ((elapsed - delay).as_millis() / FLASH.as_millis()) as u32;
+        if flash >= FLASHES {
+            return None;
+        }
+        let next = delay + FLASH * (flash + 1);
+        Some(next.saturating_sub(elapsed).max(Duration::from_millis(1)))
     }
 }
 
@@ -262,15 +384,13 @@ impl Render for DragGhost {
 
 pub(crate) struct RowGhost {
     pub(crate) line: Line,
-    pub(crate) art: fn(&Row, f32, f32, bool) -> AnyElement,
+    pub(crate) art: Option<Art>,
     pub(crate) left: f32,
     pub(crate) icon: f32,
     pub(crate) gap: f32,
     pub(crate) width: f32,
     pub(crate) text: f32,
     pub(crate) row_h: f32,
-    pub(crate) scale: f32,
-    pub(crate) previews: bool,
     pub(crate) fill: Hsla,
     pub(crate) ink: Hsla,
 }
@@ -286,8 +406,8 @@ impl Render for RowGhost {
             .font_family(tokens::system_font_family())
             .text_size(px(self.text))
             .opacity(GHOST_ALPHA)
-            .when(self.icon > 0., |ghost| {
-                ghost.child((self.art)(row, self.icon, self.scale, self.previews))
+            .when_some(self.art.as_ref().filter(|_| self.icon > 0.), |ghost, art| {
+                ghost.child(art.element(self.icon))
             })
             .child(
                 div()
@@ -306,7 +426,7 @@ impl Render for RowGhost {
 }
 
 pub(crate) struct CrumbGhost {
-    pub(crate) kind: Option<FileType<'static>>,
+    pub(crate) icon: Option<Symbol>,
     pub(crate) name: SharedString,
     pub(crate) fill: Hsla,
     pub(crate) ink: Hsla,
@@ -314,9 +434,6 @@ pub(crate) struct CrumbGhost {
 
 impl Render for CrumbGhost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let icon = self
-            .kind
-            .and_then(|kind| crate::icons::icon(kind, CRUMB_ART));
         div()
             .h(px(PATH_H))
             .pl(px(ICON_LEAD))
@@ -332,7 +449,7 @@ impl Render for CrumbGhost {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .children(icon.map(|icon| icon.img())),
+                    .children(self.icon.as_ref().map(Symbol::img)),
             )
             .child(
                 div()
@@ -375,6 +492,7 @@ impl FinderDemo {
                     since: Instant::now(),
                     forced: false,
                     spent: false,
+                    timer: None,
                 })
             }
             (None, Some(_)) => self.spring = None,
@@ -384,8 +502,13 @@ impl FinderDemo {
     }
 
     pub(crate) fn spring_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.spring.is_some() && !cx.has_active_drag() {
-            self.spring = None;
+        if !cx.has_active_drag() {
+            if self.spring.is_some() {
+                self.spring = None;
+            }
+            if self.pane_drop_hover {
+                self.pane_drop_hover = false;
+            }
         }
         let Some(spring) = &mut self.spring else {
             return;
@@ -393,11 +516,23 @@ impl FinderDemo {
         if spring.delay().is_none() {
             return;
         }
-        if spring.flash().is_none_or(|flash| flash < FLASHES) {
-            window.request_animation_frame();
+        if let Some(wait) = spring.next_wake() {
+            if spring.timer.is_none() {
+                spring.timer = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(wait).await;
+                    this.update(cx, |this, cx| {
+                        if let Some(spring) = &mut this.spring {
+                            spring.timer = None;
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                }));
+            }
             return;
         }
         spring.spent = true;
+        spring.timer = None;
         let (key, into, twist) = (spring.key.clone(), spring.into, spring.twist);
         if twist {
             self.disclose(&key, true);
@@ -433,6 +568,7 @@ impl FinderDemo {
         if let Some(spring) = &mut self.spring {
             spring.since = Instant::now();
             spring.forced = true;
+            spring.timer = None;
             cx.notify();
         }
     }
@@ -470,10 +606,26 @@ impl FinderDemo {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let ours = event
+            .drag(cx)
+            .source()
+            .is_none_or(|source| *source == cx.entity().downgrade());
         let at = event.event.position;
+        self.update_pane_drop_hover(event, cx);
+        if !ours {
+            return;
+        }
         let size = window.viewport_size();
         let outside = at.x < px(0.) || at.y < px(0.) || at.x >= size.width || at.y >= size.height;
-        if at.x >= self.metrics().left && !outside {
+        let sidebar_left = if self.in_pane {
+            self.above
+                .as_ref()
+                .and_then(WeakEntity::upgrade)
+                .map_or(px(0.), |host| host.read(cx).sidebar_metrics().left)
+        } else {
+            self.metrics().left
+        };
+        if at.x >= sidebar_left && !outside {
             return;
         }
         let keys = event.drag(cx).keys(&self.selected.snapshot());
@@ -486,6 +638,100 @@ impl FinderDemo {
         if handed {
             cx.stop_active_drag(window);
         }
+    }
+
+    pub(crate) fn drag_source_state<D: Grabbed>(
+        &self,
+        grab: &D,
+        cx: &Context<Self>,
+    ) -> (Arc<HashSet<SharedString>>, Point<Pixels>, bool) {
+        let mine = cx.entity().downgrade();
+        match grab.source() {
+            Some(source) if *source != mine => {
+                let Some(src) = source.upgrade() else {
+                    return (Arc::default(), Point::default(), false);
+                };
+                let src = src.read(cx);
+                (src.selected.snapshot(), src.pressed_at, false)
+            }
+            _ => (self.selected.snapshot(), self.pressed_at, true),
+        }
+    }
+
+    fn can_accept_pane_drop<D: Grabbed>(&self, grab: &D, cx: &Context<Self>) -> bool {
+        let into = self.here();
+        if into != crate::locations::AIRDROP && crate::locations::is_location(into) {
+            return false;
+        }
+        let (selected, _, same_pane) = self.drag_source_state(grab, cx);
+        if same_pane && self.view == ICON_VIEW {
+            return false;
+        }
+        if grab.carries(&selected, &SharedString::new_static(into)) {
+            return false;
+        }
+        grab.can_drop_into(&selected, into)
+    }
+
+    fn update_pane_drop_hover<D: Grabbed>(
+        &mut self,
+        event: &DragMoveEvent<D>,
+        cx: &mut Context<Self>,
+    ) {
+        let at = event.event.position;
+        let over = event.bounds.contains(&at)
+            && at.x >= self.metrics().left
+            && !self.beneath_pane(at)
+            && self.spring.is_none()
+            && self.can_accept_pane_drop(event.drag(cx), cx);
+        if self.pane_drop_hover != over {
+            self.pane_drop_hover = over;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn drag_dropped<D: Grabbed>(
+        &mut self,
+        grab: &D,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pane_drop_hover = false;
+        if window.mouse_position().x < self.metrics().left {
+            return;
+        }
+        let (selected, pressed_at, same_pane) = self.drag_source_state(grab, cx);
+        if !grab.wandered(window, pressed_at) {
+            return;
+        }
+        let into = self
+            .spring
+            .take()
+            .map_or_else(|| self.here(), |spring| spring.into);
+        if same_pane && self.view == ICON_VIEW && into == self.here() {
+            return;
+        }
+        if grab.carries(&selected, &SharedString::new_static(into)) {
+            return;
+        }
+        let keys = grab.keys(&selected);
+        if into == crate::locations::AIRDROP {
+            let paths: Vec<PathBuf> = keys
+                .iter()
+                .map(|key| PathBuf::from(key.as_ref()))
+                .filter(|path| path.is_absolute())
+                .collect();
+            self.airdrop_paths(&paths);
+            return;
+        }
+        if crate::locations::is_location(into) {
+            return;
+        }
+        if self.view == ICON_VIEW && into == self.here() {
+            self.land_icons(&keys, window.mouse_position());
+        }
+        self.drop_into(into, &keys, window, cx);
+        cx.notify();
     }
 
     pub(crate) fn files_dropped(
@@ -619,7 +865,7 @@ fn trashable(paths: &[PathBuf], trash: Option<&Path>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::trashable;
+    use super::{key_can_drop_into, trashable};
     use std::path::{Path, PathBuf};
 
     fn paths(list: &[&str]) -> Vec<PathBuf> {
@@ -637,5 +883,15 @@ mod tests {
         assert!(!trashable(&paths(&["/Volumes/D/.Trashes/501/b"]), trash));
         assert!(trashable(&paths(&["/Users/me/.Trashed/b"]), trash));
         assert!(trashable(&paths(&["/Users/me/a"]), None));
+    }
+
+    #[test]
+    fn pane_drop_check_rejects_same_dir_and_allows_other_dir() {
+        assert!(!key_can_drop_into("/Users/me/a.txt", "/Users/me"));
+        assert!(key_can_drop_into("/Users/me/a.txt", "/Users/me/Desktop"));
+        assert!(key_can_drop_into(
+            "/Users/me/a.txt",
+            crate::locations::AIRDROP
+        ));
     }
 }

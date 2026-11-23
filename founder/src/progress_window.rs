@@ -63,11 +63,14 @@ fn open(focus: bool, cx: &mut App) {
         let Some(mtm) = MainThreadMarker::new().filter(|_| !shown()) else {
             return;
         };
-        let rows: Vec<f32> = demos(cx)
+        let mut rows: Vec<f32> = demos(cx)
             .iter()
             .flat_map(|demo| demo.read(cx).jobs.iter().filter(|job| job.shown()))
             .map(|job| job.height())
             .collect();
+        let drive_jobs = crate::drive_sync::jobs_snapshot();
+        let drive_only = rows.is_empty() && !drive_jobs.is_empty();
+        rows.extend(drive_jobs.iter().map(|_| ROW_H));
         let tall = height(&rows, mtm);
         let opened = cx.open_window(
             WindowOptions {
@@ -80,7 +83,7 @@ fn open(focus: bool, cx: &mut App) {
                 ..window_options()
             },
             |window, cx| {
-                window.set_window_title("Copy");
+                window.set_window_title(if drive_only { "Google Drive" } else { "Copy" });
                 system_corners(window);
                 remember_frame(window, FRAME);
                 window.resize(size(px(WIDTH), tall));
@@ -130,7 +133,7 @@ impl Progress {
             loop {
                 cx.background_executor().timer(TICK).await;
                 let running = this.update(cx, |this, cx| {
-                    let mut running = false;
+                    let mut running = crate::drive_sync::has_uploads();
                     for demo in demos(cx) {
                         running |= demo.update(cx, |demo, _| demo.poll_jobs());
                     }
@@ -177,6 +180,11 @@ impl Render for Progress {
                 heights.push(job.height());
                 rows.push(progress_row(job, demo));
             }
+        }
+        for drive_job in &crate::drive_sync::jobs_snapshot() {
+            running = true;
+            heights.push(ROW_H);
+            rows.push(crate::chrome::drive_banner::drive_progress_row(drive_job, cx));
         }
         let asking = demos.iter().any(|demo| demo.read(cx).conflict.is_some());
         if let Some(close) =

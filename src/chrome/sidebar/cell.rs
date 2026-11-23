@@ -1,5 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
 
 use gpui::{Pixels, SharedString};
@@ -7,22 +9,168 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, NSObjectProtocol};
 use objc2::{AnyThread, ClassType, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSBezierPath, NSBundleImageExtension, NSButton, NSButtonCell, NSCellImagePosition, NSColor,
-    NSEvent, NSFont, NSFontTextStyleBody, NSGraphicsContext, NSImage, NSImageAlignment,
-    NSImageScaling, NSImageSymbolConfiguration, NSImageSymbolScale, NSImageView, NSLineBreakMode,
+    NSAttributedStringNSStringDrawing, NSBezierPath, NSBitmapFormat, NSBundleImageExtension,
+    NSButton, NSButtonCell, NSCellImagePosition, NSColor, NSEvent, NSFont, NSFontAttributeName,
+    NSFontTextStyleBody, NSGraphicsContext, NSImage, NSImageAlignment, NSImageScaling,
+    NSImageSymbolConfiguration, NSImageSymbolScale, NSImageView, NSLineBreakMode, NSLineCapStyle,
     NSOutlineView, NSTableCellView, NSTextAlignment, NSTextField, NSTrackingArea,
-    NSTrackingAreaOptions, NSUserInterfaceItemIdentification, NSView, NSWindingRule,
+    NSTrackingAreaOptions, NSUserInterfaceItemIdentification, NSView, NSWindingRule, NSWorkspace,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSBundle, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, ns_string,
+    MainThreadMarker, NSAttributedString, NSBundle, NSDictionary, NSNumber, NSPoint,
+    NSProcessInfo, NSRect, NSSize, NSString, ns_string,
 };
+use objc2_quartz_core::{CABasicAnimation, CAMediaTiming};
 
 use super::model::Node;
 use super::{BADGE_GAP, CORE_TYPES_BUNDLE, Shared, SidebarIcon, SidebarRowSize};
 
+const PROGRESS_SIZE: f64 = 15.0;
+
+struct ProgressIvars {
+    value: Cell<Option<f64>>,
+    spinning: Cell<bool>,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "NGSidebarProgressView"]
+    #[ivars = ProgressIvars]
+    struct SidebarProgressView;
+
+    impl SidebarProgressView {
+        #[unsafe(method(fittingSize))]
+        fn fitting_size(&self) -> NSSize {
+            NSSize::new(PROGRESS_SIZE, PROGRESS_SIZE)
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            let Some(value) = self.ivars().value.get() else {
+                return;
+            };
+            let b = self.bounds();
+            let side = b.size.width.min(b.size.height);
+            let center = NSPoint::new(b.origin.x + b.size.width * 0.5, b.origin.y + b.size.height * 0.5);
+            let radius = (side * 0.5 - 1.5).max(2.0);
+            let accent = NSColor::controlAccentColor();
+            if value < 0.0 {
+                let track = NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
+                    NSPoint::new(center.x - radius, center.y - radius),
+                    NSSize::new(radius * 2.0, radius * 2.0),
+                ));
+                track.setLineWidth(1.5);
+                NSColor::tertiaryLabelColor().setStroke();
+                track.stroke();
+
+                let arc = NSBezierPath::bezierPath();
+                arc.setLineWidth(1.75);
+                arc.setLineCapStyle(NSLineCapStyle::Round);
+                arc.appendBezierPathWithArcWithCenter_radius_startAngle_endAngle_clockwise(
+                    center, radius, 90.0, -25.0, true,
+                );
+                accent.setStroke();
+                arc.stroke();
+            } else {
+                let frac = value.clamp(0.04, 1.0);
+                let ring = NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
+                    NSPoint::new(center.x - radius, center.y - radius),
+                    NSSize::new(radius * 2.0, radius * 2.0),
+                ));
+                ring.setLineWidth(1.25);
+                accent.colorWithAlphaComponent(0.35).setStroke();
+                ring.stroke();
+
+                let inner_r = (radius - 1.5).max(1.5);
+                let pie = NSBezierPath::bezierPath();
+                pie.moveToPoint(center);
+                pie.appendBezierPathWithArcWithCenter_radius_startAngle_endAngle_clockwise(
+                    center,
+                    inner_r,
+                    90.0,
+                    90.0 - frac * 360.0,
+                    true,
+                );
+                pie.closePath();
+                accent.setFill();
+                pie.fill();
+            }
+        }
+    }
+);
+
+impl SidebarProgressView {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(ProgressIvars {
+            value: Cell::new(None),
+            spinning: Cell::new(false),
+        });
+        let view: Retained<Self> = unsafe {
+            msg_send![
+                super(this),
+                initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(PROGRESS_SIZE, PROGRESS_SIZE))
+            ]
+        };
+        view.setWantsLayer(true);
+        view.setHidden(true);
+        view
+    }
+
+    fn sync_spin(&self, want_spin: bool) {
+        let Some(layer) = self.layer() else {
+            return;
+        };
+        let key = ns_string!("ngSidebarUploadSpin");
+        if want_spin {
+            let b = self.bounds();
+            let f = self.frame();
+            layer.setAnchorPoint(NSPoint::new(0.5, 0.5));
+            layer.setPosition(NSPoint::new(
+                f.origin.x + b.size.width * 0.5,
+                f.origin.y + b.size.height * 0.5,
+            ));
+            if !self.ivars().spinning.get() {
+                let anim =
+                    CABasicAnimation::animationWithKeyPath(Some(ns_string!("transform.rotation.z")));
+                let from = NSNumber::new_f64(0.0);
+                let to = NSNumber::new_f64(-std::f64::consts::TAU);
+                unsafe {
+                    anim.setFromValue(Some(&from));
+                    anim.setToValue(Some(&to));
+                }
+                anim.setDuration(1.0);
+                anim.setRepeatCount(f32::INFINITY);
+                layer.addAnimation_forKey(&anim, Some(key));
+                self.ivars().spinning.set(true);
+            }
+        } else if self.ivars().spinning.replace(false) {
+            layer.removeAnimationForKey(key);
+        }
+    }
+
+    fn set_progress(&self, progress: Option<f64>) {
+        let prev = self.ivars().value.replace(progress);
+        match progress {
+            Some(p) => {
+                self.setHidden(false);
+                self.sync_spin(p < 0.0);
+                if prev != Some(p) {
+                    self.setNeedsDisplay(true);
+                }
+            }
+            None => {
+                self.sync_spin(false);
+                self.setHidden(true);
+            }
+        }
+    }
+}
+
 pub(super) struct CellIvars {
     group: bool,
     pub(super) badge: Retained<NSTextField>,
+    progress: Retained<SidebarProgressView>,
     eject: Retained<EjectButton>,
     tint: RefCell<Option<Retained<NSColor>>>,
     muted: Cell<bool>,
@@ -30,9 +178,12 @@ pub(super) struct CellIvars {
 
 impl CellIvars {
     fn trailing(&self) -> Option<&NSView> {
+        let progress: &NSView = &self.progress;
         let eject: &NSView = &self.eject;
         let badge: &NSView = &self.badge;
-        [eject, badge].into_iter().find(|view| !view.isHidden())
+        [progress, eject, badge]
+            .into_iter()
+            .find(|view| !view.isHidden())
     }
 }
 
@@ -65,7 +216,7 @@ define_class!(
             };
             let bounds = self.bounds();
             let size = trailing.fittingSize();
-            let (x, reserved) = if self.ivars().eject.isHidden() {
+            let (x, reserved) = if !self.ivars().progress.isHidden() || self.ivars().eject.isHidden() {
                 (bounds.size.width - size.width, size.width + BADGE_GAP)
             } else {
                 // Finder's title yields the eject's slot and one point more, at 2x only.
@@ -80,6 +231,10 @@ define_class!(
                 NSPoint::new(x, ((bounds.size.height - size.height) / 2.).round()),
                 size,
             ));
+            if !self.ivars().progress.isHidden() {
+                let want_spin = self.ivars().progress.ivars().value.get().is_some_and(|p| p < 0.0);
+                self.ivars().progress.sync_spin(want_spin);
+            }
 
             if let Some(title) = unsafe { self.textField() } {
                 let frame = title.frame();
@@ -253,6 +408,8 @@ fn make_cell(
     badge.setTextColor(Some(&NSColor::secondaryLabelColor()));
     badge.setHidden(true);
 
+    let progress = SidebarProgressView::new(mtm);
+
     let eject = EjectButton::new(mtm);
     eject.setHidden(true);
     unsafe {
@@ -263,6 +420,7 @@ fn make_cell(
     let this = SidebarCell::alloc(mtm).set_ivars(CellIvars {
         group,
         badge,
+        progress,
         eject,
         tint: RefCell::new(None),
         muted: Cell::new(false),
@@ -283,6 +441,7 @@ fn make_cell(
     }
 
     cell.addSubview(&cell.ivars().badge);
+    cell.addSubview(&cell.ivars().progress);
     cell.addSubview(&cell.ivars().eject);
     cell
 }
@@ -474,14 +633,172 @@ fn key_window(view: &NSOutlineView) -> bool {
     view.window().is_some_and(|window| window.isKeyWindow())
 }
 
+fn emoji_image(text: &SharedString, points: f64) -> Option<Retained<NSImage>> {
+    thread_local! {
+        static EMOJIS: RefCell<HashMap<(SharedString, u32), Retained<NSImage>>> =
+            RefCell::new(HashMap::new());
+    }
+    let key = (text.clone(), points as u32);
+    if let Some(hit) = EMOJIS.with_borrow(|cache| cache.get(&key).cloned()) {
+        return Some(hit);
+    }
+    let label = text.clone();
+    let draw = block2::RcBlock::new(move |rect: NSRect| -> Bool {
+        let font = NSFont::systemFontOfSize((points * 0.82).max(10.));
+        let font_obj: &AnyObject = font.as_ref();
+        let attrs = NSDictionary::from_slices(&[unsafe { NSFontAttributeName }], &[font_obj]);
+        let attr = unsafe {
+            NSAttributedString::initWithString_attributes(
+                NSAttributedString::alloc(),
+                &NSString::from_str(&label),
+                Some(&attrs),
+            )
+        };
+        let glyph = attr.size();
+        let x = rect.origin.x + (rect.size.width - glyph.width) / 2.;
+        let y = rect.origin.y + (rect.size.height - glyph.height) / 2.;
+        attr.drawAtPoint(NSPoint::new(x, y));
+        Bool::YES
+    });
+    let image = NSImage::imageWithSize_flipped_drawingHandler(
+        NSSize::new(points, points),
+        false,
+        &draw,
+    );
+    image.setTemplate(false);
+    EMOJIS.with_borrow_mut(|cache| {
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        cache.insert(key, image.clone());
+    });
+    Some(image)
+}
+
+fn is_monochrome_pixmap(rgba: &[u8]) -> bool {
+    let mut saw_pixel = false;
+    for px in rgba.chunks_exact(4) {
+        let a = px[3];
+        if a < 16 {
+            continue;
+        }
+        saw_pixel = true;
+        // Un-premultiply roughly to check chroma saturation.
+        let r = ((px[0] as u32) * 255 / a as u32).min(255);
+        let g = ((px[1] as u32) * 255 / a as u32).min(255);
+        let b = ((px[2] as u32) * 255 / a as u32).min(255);
+        let spread = r.max(g).max(b) - r.min(g).min(b);
+        if spread > 20 {
+            return false;
+        }
+    }
+    saw_pixel
+}
+
+fn rasterize_svg(source: &str, points: f64, force_template: bool) -> Option<Retained<NSImage>> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut hasher = DefaultHasher::new();
+    trimmed.hash(&mut hasher);
+    let key = (hasher.finish(), (points * 2.).round() as u32, force_template);
+    thread_local! {
+        static SVGS: RefCell<HashMap<(u64, u32, bool), Option<Retained<NSImage>>>> =
+            RefCell::new(HashMap::new());
+    }
+    if let Some(hit) = SVGS.with_borrow(|cache| cache.get(&key).cloned()) {
+        return hit;
+    }
+
+    let owned;
+    let bytes: &[u8] = if trimmed.starts_with('/') && !trimmed.starts_with('<') {
+        owned = std::fs::read(trimmed).ok()?;
+        &owned
+    } else {
+        trimmed.as_bytes()
+    };
+
+    let built = (|| {
+        let opts = resvg::usvg::Options::default();
+        let tree = resvg::usvg::Tree::from_data(bytes, &opts).ok()?;
+        let tree_size = tree.size();
+        let (tw, th) = (tree_size.width(), tree_size.height());
+        if tw <= 0. || th <= 0. {
+            return None;
+        }
+        let side = (points * 2.).round().clamp(16., 256.) as u32;
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(side, side)?;
+        let fit = (side as f32 / tw).min(side as f32 / th);
+        let tx = (side as f32 - tw * fit) / 2.;
+        let ty = (side as f32 - th * fit) / 2.;
+        let transform = resvg::tiny_skia::Transform::from_scale(fit, fit).post_translate(tx, ty);
+        resvg::render(&tree, transform, &mut pixmap.as_mut());
+
+        let template = force_template || is_monochrome_pixmap(pixmap.data());
+        let side_usize = side as usize;
+        let rep = crate::system::tokens::bitmap(side_usize, side_usize, NSBitmapFormat::empty())?;
+        let dst = rep.bitmapData();
+        if dst.is_null() {
+            return None;
+        }
+        let out = unsafe { std::slice::from_raw_parts_mut(dst, side_usize * side_usize * 4) };
+        let src = pixmap.data();
+        if template {
+            for (to, from) in out.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                to.copy_from_slice(&[0, 0, 0, from[3]]);
+            }
+        } else {
+            out.copy_from_slice(src);
+        }
+        let size = NSSize::new(points, points);
+        rep.setSize(size);
+        let image = NSImage::initWithSize(NSImage::alloc(), size);
+        image.addRepresentation(&rep);
+        image.setTemplate(template);
+        Some(image)
+    })();
+
+    SVGS.with_borrow_mut(|cache| {
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        cache.insert(key, built.clone());
+    });
+    built
+}
+
+/// Rasterises inline SVG markup or a `.svg` file path into a Retina `NSImage`.
+pub fn svg_image(svg: &str, points: Pixels, force_template: bool) -> Option<Retained<NSImage>> {
+    rasterize_svg(svg, points.to_f64(), force_template)
+}
+
+/// Renders an emoji string into a Retina `NSImage` sized to `points`.
+pub fn emoji_preview(text: &str, points: Pixels) -> Option<Retained<NSImage>> {
+    emoji_image(&SharedString::from(text.to_owned()), points.to_f64())
+}
+
+fn file_icon_image(path: &SharedString, points: f64) -> Option<Retained<NSImage>> {
+    let icon = NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(path));
+    let copy: Retained<NSImage> = unsafe { msg_send![&*icon, copy] };
+    copy.setSize(NSSize::new(points, points));
+    copy.setTemplate(false);
+    Some(copy)
+}
+
 fn icon_image(icon: &SidebarIcon, points: f64) -> Option<Retained<NSImage>> {
     match icon {
         SidebarIcon::Symbol(name) | SidebarIcon::TintedSymbol(name, _) => system_symbol(name),
-        SidebarIcon::SymbolOrResource(name, resource) => {
+        SidebarIcon::SymbolOrResource(name, resource)
+        | SidebarIcon::TintedSymbolOrResource(name, resource, _) => {
             system_symbol(name).or_else(|| core_types_template(resource, points))
         }
         SidebarIcon::SystemResource(name) => core_types_template(name, points),
         SidebarIcon::Dot(_) | SidebarIcon::Dots => tag_dot_image(icon),
+        SidebarIcon::Svg(svg) => rasterize_svg(svg, points, false),
+        SidebarIcon::TintedSvg(svg, _) => rasterize_svg(svg, points, true),
+        SidebarIcon::Emoji(text) => emoji_image(text, points),
+        SidebarIcon::FileIcon(path) => file_icon_image(path, points),
     }
 }
 
@@ -497,7 +814,16 @@ fn configure_cell(cell: &SidebarCell, node: &Node, icon_points: f64) {
         Some(SidebarIcon::Dot(Some(rgb))) => Some(srgb(rgb)),
         _ => None,
     };
-    let tinted = matches!(node.icon, Some(SidebarIcon::TintedSymbol(..)));
+    let tinted = matches!(
+        node.icon,
+        Some(
+            SidebarIcon::TintedSymbol(..)
+                | SidebarIcon::TintedSymbolOrResource(..)
+                | SidebarIcon::TintedSvg(..)
+                | SidebarIcon::Emoji(..)
+                | SidebarIcon::FileIcon(..)
+        )
+    );
     cell.ivars().muted.set(node.muted && !tinted);
 
     if let Some(view) = unsafe { cell.imageView() } {
@@ -519,7 +845,8 @@ fn configure_cell(cell: &SidebarCell, node: &Node, icon_points: f64) {
         }
         None => badge.setHidden(true),
     }
-    cell.ivars().eject.setHidden(!node.eject);
+    cell.ivars().progress.set_progress(node.progress);
+    cell.ivars().eject.setHidden(!node.eject || node.progress.is_some());
 
     cell.setNeedsLayout(true);
 }
@@ -609,6 +936,24 @@ mod tests {
             assert!(system_symbol(name).is_some(), "{name}");
         }
         assert!(system_symbol("not.a.real.sf.symbol").is_none());
+    }
+
+    #[test]
+    fn svg_sidebar_icons_rasterize_monochrome_as_template_and_color_as_full_color() {
+        let mono = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" fill="#000000"/></svg>"##;
+        let mono_img = icon_image(&SidebarIcon::Svg(mono.into()), 18.).expect("mono svg");
+        assert!(mono_img.isTemplate());
+
+        let color = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" fill="#ff3b30"/></svg>"##;
+        let color_img = icon_image(&SidebarIcon::Svg(color.into()), 18.).expect("color svg");
+        assert!(!color_img.isTemplate());
+
+        let tinted_img = icon_image(
+            &SidebarIcon::TintedSvg(color.into(), crate::system::tokens::SystemColor::SystemBlue),
+            18.,
+        )
+        .expect("tinted svg");
+        assert!(tinted_img.isTemplate());
     }
 
     #[test]

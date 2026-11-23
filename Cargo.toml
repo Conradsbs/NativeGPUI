@@ -22,6 +22,7 @@ private-api = []
 gpui = { git = "https://github.com/zed-industries/zed", rev = "90d8514059561f0e44af0a32e84e1c329cef3232" }
 image = "0.25"
 raw-window-handle = "0.6"
+resvg = { version = "0.46", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
@@ -97,6 +98,11 @@ path = "probes/tabular_figures.rs"
 [[example]]
 name = "z_order"
 path = "probes/z_order.rs"
+
+[[test]]
+name = "liquid_toolbar_appkit"
+path = "tests/liquid_toolbar_appkit.rs"
+harness = false
 
 [profile.release]
 lto = false

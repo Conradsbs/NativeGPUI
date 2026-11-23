@@ -276,6 +276,7 @@ impl Render for PreviewPane {
                         .child(card),
                 ),
         )
+        .hide_traffic_lights()
         .into_any_element()
     }
 }

@@ -4,6 +4,8 @@ use std::io;
 use std::os::macos::fs::MetadataExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -365,6 +367,65 @@ fn io_error(err: Retained<NSError>) -> io::Error {
 
 pub fn walk_size(path: &Path) -> u64 {
     walk_size_once(path, &mut HashSet::new())
+}
+
+/// Fast, iterative, same-volume folder size walk capped by entry count, time budget, and cancel flag.
+/// Returns `None` if cancelled or if the folder exceeds the lightweight budget.
+pub fn walk_size_bounded(
+    path: &Path,
+    max_entries: usize,
+    max_time: Duration,
+    cancel: &AtomicBool,
+) -> Option<u64> {
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let root = std::fs::symlink_metadata(path).ok()?;
+    if !root.is_dir() {
+        return Some(root.len());
+    }
+    let root_dev = root.dev();
+    let started = Instant::now();
+    let mut seen = HashSet::new();
+    let mut stack = vec![path.to_path_buf()];
+    let mut total: u64 = 0;
+    let mut entries_seen: usize = 0;
+
+    while let Some(dir) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            entries_seen += 1;
+            if entries_seen > max_entries {
+                return None;
+            }
+            if entries_seen & 63 == 0 {
+                if cancel.load(Ordering::Relaxed) || started.elapsed() >= max_time {
+                    return None;
+                }
+            }
+            let child = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&child) else {
+                continue;
+            };
+            if meta.dev() != root_dev {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(child);
+            } else {
+                if meta.nlink() > 1 && !seen.insert((meta.dev(), meta.ino())) {
+                    continue;
+                }
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    Some(total)
 }
 
 fn walk_size_once(path: &Path, seen: &mut HashSet<(u64, u64)>) -> u64 {

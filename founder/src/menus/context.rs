@@ -137,7 +137,7 @@ pub(crate) fn item(selected: &HashSet<SharedString>, line: &Line) -> Menu {
         }
         None => menu.item(MenuEntry::item("Open"), Act::Open),
     }
-    if line.row.dataless {
+    if line.row.dataless && !crate::drive::is_workspace_doc(Path::new(line.key.as_ref())) {
         menu.item(MenuEntry::item("Download Now"), Act::DownloadNow);
     }
     let package = if line.row.package {
@@ -292,30 +292,63 @@ fn drive_rows(menu: &mut Menu, selected: &HashSet<SharedString>, line: &Line, in
     if !crate::drive::all_in_drive(&chosen) {
         return;
     }
-    let dataless = if in_selection {
-        selected_lines(selected).any(|line| line.row.dataless)
-    } else {
-        line.row.dataless
+    menu.separator();
+    let drive_app = crate::drive::app_path();
+    let entry = |title: &str| {
+        let item = MenuEntry::item(title);
+        match drive_app {
+            Some(app) => item.file_icon(native_gpui::tokens::FileType::Path(app)),
+            None => item.symbol("icloud"),
+        }
     };
-    if dataless {
-        menu.item(MenuEntry::item("Make available offline"), Act::DriveOffline);
-    } else {
-        menu.item(MenuEntry::item("Remove download"), Act::DriveOnline);
+    let has_downloadable = chosen
+        .iter()
+        .any(|path| !crate::drive::is_workspace_doc(path));
+    if has_downloadable {
+        let has_dir = if in_selection {
+            selected_lines(selected).any(|line| line.row.opens.is_some())
+        } else {
+            line.row.opens.is_some()
+        };
+        let has_dataless = if in_selection {
+            selected_lines(selected)
+                .any(|line| line.row.dataless && !crate::drive::is_workspace_doc(Path::new(line.key.as_ref())))
+        } else {
+            line.row.dataless && !crate::drive::is_workspace_doc(Path::new(line.key.as_ref()))
+        };
+        let has_downloaded = if in_selection {
+            selected_lines(selected).any(|line| {
+                line.row.opens.is_none()
+                    && !line.row.dataless
+                    && !crate::drive::is_workspace_doc(Path::new(line.key.as_ref()))
+            })
+        } else {
+            line.row.opens.is_none()
+                && !line.row.dataless
+                && !crate::drive::is_workspace_doc(Path::new(line.key.as_ref()))
+        };
+        // Folders don't carry SF_DATALESS on the directory inode itself, so offer both actions.
+        if has_dir || has_dataless {
+            menu.item(entry("Make available offline"), Act::DriveOffline);
+        }
+        if has_dir || has_downloaded {
+            menu.item(entry("Remove download"), Act::DriveOnline);
+        }
     }
     if chosen.len() == 1 {
-        menu.item(MenuEntry::item("Open with Google Drive"), Act::DriveOpen);
-        menu.item(MenuEntry::item("Share with Google Drive"), Act::DriveShare);
-        menu.item(MenuEntry::item("Copy link to clipboard"), Act::DriveLink);
+        menu.item(entry("Open with Google Drive"), Act::DriveOpen);
+        menu.item(entry("Share with Google Drive"), Act::DriveShare);
+        menu.item(entry("Copy link to clipboard"), Act::DriveLink);
         if line.row.opens.is_none() {
+            menu.item(entry("Copy download link"), Act::DriveDownloadLink);
+            menu.item(entry("Add shortcut to Google Drive"), Act::DriveShortcut);
             menu.item(
-                MenuEntry::item("Add shortcut to Google Drive"),
-                Act::DriveShortcut,
-            );
-            menu.item(
-                MenuEntry::item("Manage versions with Google Drive"),
+                entry("Manage versions with Google Drive"),
                 Act::DriveVersions,
             );
         }
+    } else if chosen.iter().all(|path| !path.is_dir()) {
+        menu.item(entry("Copy download links"), Act::DriveDownloadLink);
     }
 }
 
@@ -501,8 +534,31 @@ pub(crate) fn sidebar(id: &SharedString) -> Menu {
         Some(name) => tag_row(id, name),
         None if id.starts_with('/') => place_row(id),
         None if crate::remote::is_remote(id) => server_row(intern(id)),
+        None if id.as_ref() == crate::search::RECENTS || crate::locations::is_location(id) => {
+            special_row(intern(id))
+        }
         None => Menu::default(),
     }
+}
+
+fn special_row(at: &'static str) -> Menu {
+    let mut menu = Menu::default();
+    menu.item(MenuEntry::item("Open in New Tab"), Act::OpenTab(at));
+    menu.item(
+        MenuEntry::item("Open in New Window").option_alternate(),
+        Act::OpenWindowAt(at),
+    );
+    menu.separator();
+    menu.item(
+        MenuEntry::item("Remove from Sidebar"),
+        Act::RemoveFromSidebar(at),
+    );
+    menu.separator();
+    menu.item(
+        MenuEntry::item("Customize Icon\u{2026}"),
+        Act::CustomizeFolder(at),
+    );
+    menu
 }
 
 fn server_row(at: &'static str) -> Menu {
@@ -520,6 +576,10 @@ fn server_row(at: &'static str) -> Menu {
     );
     menu.separator();
     menu.item(MenuEntry::item("Get Info"), Act::GetInfoAt(at));
+    menu.item(
+        MenuEntry::item("Customize Icon\u{2026}"),
+        Act::CustomizeFolder(at),
+    );
     menu
 }
 
@@ -623,6 +683,12 @@ fn place_row(id: &SharedString) -> Menu {
     } else if crate::chrome::sidebar::pinned(at) {
         menu.item(rename, Act::RenameAt(at));
     }
+    let customize_label = if volume.is_none() && held && path.is_dir() && !is_package(path) {
+        "Customize Folder\u{2026}"
+    } else {
+        "Customize Icon\u{2026}"
+    };
+    menu.item(MenuEntry::item(customize_label), Act::CustomizeFolder(at));
     if held {
         menu.item(MenuEntry::item("Add to Dock"), Act::AddToDock(at));
     }

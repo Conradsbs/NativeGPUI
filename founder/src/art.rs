@@ -134,6 +134,15 @@ pub(crate) fn list_art(row: &Row, size: f32, scale: f32, previews: bool) -> Art 
         .unwrap_or(Art::Glyph(row.face))
 }
 
+pub(crate) fn item_art_cached(row: &Row, size: f32, scale: f32, previews: bool) -> Art {
+    previews
+        .then(|| thumb(row, size, scale, true, true))
+        .flatten()
+        .map(Art::Picture)
+        .or_else(|| type_symbol(kind_of(row), row.face, size).map(Art::Icon))
+        .unwrap_or(Art::Glyph(row.face))
+}
+
 pub(crate) fn poster_art(
     row: &Row,
     width: f32,

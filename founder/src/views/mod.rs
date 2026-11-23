@@ -13,6 +13,7 @@ use native_gpui::tokens::SystemColor;
 use crate::app::FinderDemo;
 use crate::art::small_glyph;
 use crate::dragdrop::{Lit, RowDrag, drop_target};
+use crate::views::icon::TileDrag;
 
 fn run_pill(fill: Hsla, inset: f32, radius: f32, (above, below): (bool, bool)) -> Div {
     let corner = |joined: bool| px(if joined { 0. } else { radius });
@@ -44,5 +45,6 @@ fn folder_drop(
     this: WeakEntity<FinderDemo>,
 ) -> Stateful<Div> {
     let row = drop_target::<RowDrag>(row, key.clone(), into, band, Lit::Drawn, this.clone());
+    let row = drop_target::<TileDrag>(row, key.clone(), into, band, Lit::Drawn, this.clone());
     drop_target::<ExternalPaths>(row, key.clone(), into, band, Lit::Drawn, this)
 }

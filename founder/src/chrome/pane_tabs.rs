@@ -8,6 +8,8 @@
 //! Dragging a tab onto the list splits the window with it; dragging it to the
 //! other side moves it there.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use gpui::{
     AnyElement, Context, DragMoveEvent, FontWeight, MouseButton, Render, SharedString, WeakEntity,
     Window, div, prelude::*, px,
@@ -17,6 +19,8 @@ use native_gpui::materials::{GlassSubvariant, glass};
 use native_gpui::{LabelAlign, native_label, native_rule, native_symbol};
 
 use crate::app::FinderDemo;
+
+static TAB_DRAGGING: AtomicBool = AtomicBool::new(false);
 
 /// Height the strip adds above a pane's column headers.
 pub(crate) const STRIP_H: f32 = 36.;
@@ -105,9 +109,15 @@ impl FinderDemo {
         }
         self.pane_tab = self.pane_tab.min(self.pane_tabs.len() - 1);
         let tab = &mut self.pane_tabs[self.pane_tab];
-        tab.shown = here;
-        tab.history.clone_from(&self.history);
-        tab.at = self.at;
+        if tab.shown != here {
+            tab.shown = here;
+        }
+        if tab.at != self.at {
+            tab.at = self.at;
+        }
+        if tab.history != self.history {
+            tab.history.clone_from(&self.history);
+        }
     }
 
     fn tab_title(&self, index: usize) -> SharedString {
@@ -135,6 +145,8 @@ impl FinderDemo {
 
     /// Shows the tab at `index` in this pane.
     pub(crate) fn pick_pane_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        native_gpui::focus_gpui(window);
+        self.activate_pane(window, cx);
         if index >= self.pane_tabs.len() || index == self.pane_tab {
             return;
         }
@@ -166,7 +178,9 @@ impl FinderDemo {
     }
 
     /// A new tab beside the active one, on the same folder.
-    pub(crate) fn add_pane_tab(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn add_pane_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        native_gpui::focus_gpui(window);
+        self.activate_pane(window, cx);
         crate::latency::begin("side +");
         self.sync_pane_tabs();
         let here = self.here();
@@ -424,6 +438,11 @@ impl FinderDemo {
     /// to, lit while the tab is over it.
     pub(crate) fn tab_drop_zone(&mut self, top: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !cx.has_active_drag() {
+            TAB_DRAGGING.store(false, Ordering::Relaxed);
+            self.tab_drop_hover = false;
+            return None;
+        }
+        if !TAB_DRAGGING.load(Ordering::Relaxed) {
             self.tab_drop_hover = false;
             return None;
         }
@@ -507,9 +526,12 @@ impl FinderDemo {
     }
 
     /// The strip, `width` wide, for this pane: built like the window's own tab bar.
-    pub(crate) fn tab_strip(&mut self, width: f32, cx: &mut Context<Self>) -> AnyElement {
+    /// In split view, only the selected side (`active_pane == true`) gets the
+    /// liquid glass pill on its active tab so the selected side is unmistakable.
+    pub(crate) fn tab_strip(&mut self, width: f32, active_pane: bool, cx: &mut Context<Self>) -> AnyElement {
         self.sync_pane_tabs();
         if !cx.has_active_drag() {
+            TAB_DRAGGING.store(false, Ordering::Relaxed);
             self.tab_insert = None;
         }
         let count = self.pane_tabs.len();
@@ -518,21 +540,30 @@ impl FinderDemo {
         let id = cx.entity_id().as_u64();
         let key = |part: u64, index: usize| id * 4096 + part * 64 + index as u64;
         let pill = system_color(SystemColor::Label);
+        let glass_tab = !self.split_shown() || active_pane;
         let mut tabs = div().absolute().inset_0().flex();
         for index in 0..count {
             let active = index == self.pane_tab;
             let hovered = self.tab_hover == Some(index);
             let title = self.tab_title(index);
-            // The active tab: AppKit's "tab" glass on the "track" glass, as the
-            // window's tab bar builds it. One pill per pane, so switching tabs
-            // moves it instead of building another.
-            let raised = active.then(|| {
+            // The active tab: AppKit's "tab" glass on the "track" glass, shown
+            // only on the selected side when in split view. On the unselected
+            // side, omit the liquid glass effect (using only a subtle flat tint
+            // when multiple tabs exist so the current tab stays readable).
+            let raised = (active && glass_tab).then(|| {
                 div().absolute().inset(px(PILL_INSET)).child(
                     glass(("ng.finder.pane.tab.pill", id))
                         .corner_radius(px((TRACK_H - 2. * PILL_INSET) / 2.))
                         .subvariant(GlassSubvariant::Tab)
                         .content_lensing_state(TAB_LENSING)
                         .tab_bar_selection(),
+                )
+            });
+            let inactive_active_fill = (active && !glass_tab && count > 1).then(|| {
+                div().absolute().inset(px(PILL_INSET)).child(
+                    native_rule(("ng.finder.pane.tab.muted", key(1, index)))
+                        .corner_radius((TRACK_H - 2. * PILL_INSET) / 2.)
+                        .tint(pill.opacity(0.07)),
                 )
             });
             let hover_fill = (hovered && !active).then(|| {
@@ -583,6 +614,11 @@ impl FinderDemo {
             // the tab is wide enough; otherwise the title takes the tab.
             let symmetric = tab_w - 2. * (CLOSE_BOX + 8.);
             let label_w = if hovered && symmetric >= 40. { symmetric } else { (tab_w - 16.).max(12.) };
+            let title_color = match (glass_tab, active) {
+                (true, true) => SystemColor::Label,
+                (true, false) | (false, true) => SystemColor::SecondaryLabel,
+                (false, false) => SystemColor::TertiaryLabel,
+            };
             let drag = PaneTabDrag { from: cx.entity().downgrade(), index, title: title.clone() };
             tabs = tabs.child(
                 div()
@@ -595,6 +631,7 @@ impl FinderDemo {
                     .items_center()
                     .justify_center()
                     .children(raised)
+                    .children(inactive_active_fill)
                     .children(hover_fill)
                     .children(separator)
                     .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
@@ -612,14 +649,20 @@ impl FinderDemo {
                     }))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| this.pick_pane_tab(index, window, cx)),
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.pick_pane_tab(index, window, cx);
+                        }),
                     )
-                    .on_drag(drag, |drag, _, _, cx| cx.new(|_| TabGhost(drag.title.clone())))
+                    .on_drag(drag, |drag, _, _, cx| {
+                        TAB_DRAGGING.store(true, Ordering::Relaxed);
+                        cx.new(|_| TabGhost(drag.title.clone()))
+                    })
                     .child(
                         div().w(px(label_w)).flex_none().child(
                             native_label(("ng.finder.pane.tab.title", key(7, index)), &title)
                                 .font_size(px(TITLE_PT))
-                                .color(if active { SystemColor::Label } else { SystemColor::SecondaryLabel })
+                                .color(title_color)
                                 .align(LabelAlign::Center),
                         ),
                     )
@@ -649,6 +692,14 @@ impl FinderDemo {
             .items_center()
             .px(px(SIDE_PAD))
             .gap(px(PLUS_GAP))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    native_gpui::focus_gpui(window);
+                    this.activate_pane(window, cx);
+                }),
+            )
             .on_drag_move(cx.listener(Self::strip_drag_moved))
             .on_drop(cx.listener(|this, drag: &PaneTabDrag, window, cx| this.strip_dropped(drag, window, cx)))
             .child(
@@ -683,9 +734,9 @@ impl FinderDemo {
                     .justify_center()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
+                        cx.listener(|this, _, window, cx| {
                             cx.stop_propagation();
-                            this.add_pane_tab(cx);
+                            this.add_pane_tab(window, cx);
                         }),
                     )
                     .child(

@@ -2,13 +2,13 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use finder_fs::entry::{Entry, EntryKind};
 use finder_fs::list::Identity;
-use gpui::{App, BackgroundExecutor, Context, SharedString, Task, Window};
+use gpui::{App, BackgroundExecutor, Context, Priority, SharedString, Task, Window};
 use parking_lot::Mutex;
 
 use crate::app::FinderDemo;
@@ -563,12 +563,14 @@ pub(crate) fn follow_events(
     cx: &mut Context<FinderDemo>,
 ) {
     cx.spawn(async move |this, cx| {
-        let (mut seen, mut seen_tags) = (0, 0);
+        let (mut seen, mut seen_tags, mut seen_drive) = (0, 0, crate::drive_sync::rev());
         loop {
             seen = EVENTS.after(seen).await;
             let (changed, items) = std::mem::take(&mut *changes.lock());
             let tags = crate::tags::tags_landed();
             let tagged = std::mem::replace(&mut seen_tags, tags) != tags;
+            let drive_rev = crate::drive_sync::rev();
+            let drive_changed = std::mem::replace(&mut seen_drive, drive_rev) != drive_rev;
             if this
                 .update(cx, |this, cx| {
                     this.retouched(&items, cx);
@@ -576,7 +578,7 @@ pub(crate) fn follow_events(
                     let events = std::mem::take(&mut *this.queue_events.lock());
                     this.handle_queue_events(events, cx);
                     this.handle_remote_events(cx);
-                    if tagged {
+                    if tagged || drive_changed {
                         cx.notify();
                     }
                 })
@@ -827,44 +829,155 @@ impl FinderDemo {
             cx.notify();
         }
     }
+}
+
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Relaxed);
+    }
+}
+
+/// Folders where recursive disk walks would be slow or wake cloud File Providers.
+/// Startup-disk folders already get instant sizes from `fsearch`; external local drives walk boundedly.
+fn skip_walk_dir(path: &Path) -> bool {
+    if matches!(
+        path.to_str(),
+        Some("/" | "/Volumes" | "/System" | "/dev" | "/Network")
+    ) {
+        return true;
+    }
+    if path.starts_with("/System") || path.starts_with("/dev") {
+        return true;
+    }
+    if finder_fs::cloud::is_google_drive_path(path) {
+        return true;
+    }
+    let home = crate::home();
+    if path.starts_with(home.join("Library/CloudStorage"))
+        || path.starts_with(home.join("Library/Mobile Documents"))
+    {
+        return true;
+    }
+    false
+}
+
+impl FinderDemo {
+    fn wants_size_column(&self) -> bool {
+        self.sort == Column::Size
+            || self.group() == Some(Column::Size)
+            || self
+                .list_columns
+                .iter()
+                .any(|spec| spec.column == Column::Size)
+    }
 
     fn weighs(&self, id: &'static str) -> bool {
         self.view == LIST_VIEW
             && self.list_look.sizes
+            && self.wants_size_column()
             && self.folders.shown(id)
             && !crate::remote::is_remote(id)
+            && !skip_walk_dir(Path::new(id))
+    }
+
+    fn apply_folder_weights(
+        &mut self,
+        id: &'static str,
+        batch: &[(SharedString, u64)],
+        cx: &mut Context<Self>,
+    ) {
+        if !self.folders.update_sizes(id, batch) {
+            return;
+        }
+        if self.sort == Column::Size || self.group() == Some(Column::Size) {
+            self.sort_folder(id, self.order(), cx);
+        }
+        cx.notify();
+    }
+
+    fn prune_weighing(&mut self) {
+        let mut weighing = std::mem::take(&mut self.weighing);
+        weighing.retain(|&at, _| self.weighs(at));
+        self.weighing = weighing;
     }
 
     pub(crate) fn weigh_folders(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        self.prune_weighing();
         if !self.weighs(id) || self.weighing.contains_key(id) {
             return;
         }
-        let owed: Vec<(SharedString, f64)> = (self.folders.get(id).into_iter())
-            .flat_map(|folder| folder.rows.iter())
-            .filter(|row| row.is_folder() && row.readable && row.size == "--")
+        let Some(folder) = self.folders.get(id) else {
+            return;
+        };
+        let mut owed: Vec<(SharedString, f64)> = folder
+            .rows
+            .iter()
+            .filter(|row| {
+                row.is_folder()
+                    && row.readable
+                    && row.size == "--"
+                    && !skip_walk_dir(Path::new(row.path.as_ref()))
+                    && !data::weight_known(&row.path, row.modified_at)
+            })
             .map(|row| (row.path.clone(), row.modified_at))
             .collect();
         if owed.is_empty() {
             return;
         }
+        // Prioritize folders currently in view so sizes pop in top-down where the user is looking.
+        if id == self.here() {
+            let (pads, _) = self.list_inset();
+            let row_h = self.row_h();
+            let seen = self.seen_items(&self.scroll, row_h, pads + folder.rows.len());
+            let first_row = seen.start.saturating_sub(pads);
+            let visible_paths: HashSet<SharedString> = folder
+                .rows
+                .iter()
+                .skip(first_row)
+                .take(seen.len().max(24))
+                .filter(|row| row.is_folder())
+                .map(|row| row.path.clone())
+                .collect();
+            if !visible_paths.is_empty() {
+                owed.sort_by_key(|(path, _)| !visible_paths.contains(path));
+            }
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let guard = CancelOnDrop(cancel.clone());
         let weighing = cx.spawn(async move |this, cx| {
+            let _guard = guard;
             let mut shown = Instant::now();
+            let mut batch: Vec<(SharedString, u64)> = Vec::new();
             for (path, at) in owed {
-                if !this.update(cx, |this, _| this.weighs(id)).unwrap_or(false) {
+                if cancel.load(Relaxed)
+                    || !this.update(cx, |this, _| this.weighs(id)).unwrap_or(false)
+                {
                     break;
                 }
-                (cx.background_executor())
-                    .spawn(async move { data::weigh(&path, at) })
+                let walk_path = path.clone();
+                let walk_cancel = cancel.clone();
+                let bytes = cx
+                    .background_executor()
+                    .spawn_with_priority(Priority::Low, async move {
+                        data::weigh_bounded(&walk_path, at, &walk_cancel)
+                    })
                     .await;
-                if shown.elapsed() >= TICK {
+                if let Some(bytes) = bytes {
+                    batch.push((path, bytes));
+                }
+                if !batch.is_empty() && shown.elapsed() >= TICK {
                     shown = Instant::now();
-                    this.update(cx, |this, cx| this.read_folder(id, cx)).ok();
+                    let ready = std::mem::take(&mut batch);
+                    this.update(cx, |this, cx| this.apply_folder_weights(id, &ready, cx))
+                        .ok();
                 }
             }
             this.update(cx, |this, cx| {
                 this.weighing.remove(id);
-                if this.weighs(id) {
-                    this.read_folder(id, cx);
+                if !batch.is_empty() && this.weighs(id) {
+                    this.apply_folder_weights(id, &batch, cx);
                 }
             })
             .ok();
@@ -1005,6 +1118,7 @@ impl FinderDemo {
             }
         }
         self.folders.pin(wanted.iter().copied());
+        self.prune_weighing();
         for &id in &wanted {
             self.weigh_folders(id, cx);
         }
@@ -1092,5 +1206,48 @@ impl FinderDemo {
                 self.read_folder(id, cx);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skip_walk_dir_guards_system_and_cloud_paths() {
+        assert!(skip_walk_dir(Path::new("/")));
+        assert!(skip_walk_dir(Path::new("/Volumes")));
+        assert!(skip_walk_dir(Path::new("/System/Library")));
+        assert!(skip_walk_dir(&crate::home().join("Library/CloudStorage/GoogleDrive-me@x.com/My Drive")));
+        assert!(skip_walk_dir(&crate::home().join("Library/Mobile Documents/com~apple~CloudDocs/Docs")));
+        assert!(!skip_walk_dir(Path::new("/Volumes/ExternalSSD/Projekts")));
+    }
+
+    #[test]
+    fn walk_size_bounded_sums_and_respects_budget_and_cancel() {
+        let dir = std::env::temp_dir().join(format!("founder-weigh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(dir.join("a.bin"), vec![0u8; 120]).unwrap();
+        std::fs::write(sub.join("b.bin"), vec![0u8; 80]).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        assert_eq!(
+            finder_fs::ops::walk_size_bounded(&dir, 100, Duration::from_secs(2), &cancel),
+            Some(200)
+        );
+        // Tight entry cap returns None instead of hanging.
+        assert_eq!(
+            finder_fs::ops::walk_size_bounded(&dir, 1, Duration::from_secs(2), &cancel),
+            None
+        );
+        // Cancelled flag aborts immediately.
+        cancel.store(true, Relaxed);
+        assert_eq!(
+            finder_fs::ops::walk_size_bounded(&dir, 100, Duration::from_secs(2), &cancel),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

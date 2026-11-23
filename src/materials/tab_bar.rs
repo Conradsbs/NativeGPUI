@@ -8,6 +8,7 @@
 //! can't be borrowed for this: outside an `NSTabBar` they stall the main
 //! thread for about a second whenever their window comes forward.
 
+use std::cell::OnceCell;
 use std::sync::LazyLock;
 
 use objc2::rc::{Allocated, Retained};
@@ -19,7 +20,7 @@ use objc2_foundation::{
 };
 use objc2_quartz_core::{CALayer, CATransaction, kCACornerCurveContinuous};
 
-use crate::bridge::appkit::Container;
+use crate::bridge::appkit::{Container, rects_equal};
 
 const BLUR: f64 = 6.;
 const FILL_OPACITY: f32 = 0.85;
@@ -38,10 +39,17 @@ pub(crate) fn wanted() -> bool {
 }
 
 fn is_dark(view: &NSView) -> bool {
-    let names = unsafe { NSArray::from_slice(&[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]) };
-    view.effectiveAppearance()
-        .bestMatchFromAppearancesWithNames(&names)
-        .is_some_and(|name| &*name == unsafe { NSAppearanceNameDarkAqua })
+    thread_local! {
+        static NAMES: OnceCell<Retained<NSArray<NSString>>> = const { OnceCell::new() };
+    }
+    NAMES.with(|names| {
+        let names = names.get_or_init(|| unsafe {
+            NSArray::from_slice(&[NSAppearanceNameAqua, NSAppearanceNameDarkAqua])
+        });
+        view.effectiveAppearance()
+            .bestMatchFromAppearancesWithNames(names)
+            .is_some_and(|name| &*name == unsafe { NSAppearanceNameDarkAqua })
+    })
 }
 
 fn filter(kind: &NSString) -> Option<Retained<AnyObject>> {
@@ -91,10 +99,6 @@ fn layer_view(mtm: MainThreadMarker) -> Retained<NSView> {
     view
 }
 
-fn backing(view: &NSView) -> Option<Retained<CALayer>> {
-    view.subviews().firstObject()?.layer()
-}
-
 /// Names the backing's look so `refresh` rebuilds filters only on a change
 /// (`CAFilter` ignores writes once committed).
 fn look_name(dark: bool) -> &'static NSString {
@@ -133,21 +137,27 @@ pub(crate) fn new_track(mtm: MainThreadMarker, content: &NSView) -> Retained<NSV
 
 /// Sizes the track's layers to `frame` and matches them to the appearance.
 pub(crate) fn refresh_track(view: &NSView, frame: NSRect) {
-    let Some(root) = backing(view) else { return };
+    let Some(layers) = view.subviews().firstObject() else { return };
+    let Some(root) = layers.layer() else { return };
     let dark = is_dark(view);
+    let frame_changed = !rects_equal(layers.frame(), frame);
+    let look_changed = root.name().as_deref() != Some(look_name(dark));
+    if !frame_changed && !look_changed {
+        return;
+    }
     without_animation(|| {
-        if let Some(layers) = view.subviews().firstObject() {
-            layers.setFrame(frame);
-        }
-        root.setCornerRadius(frame.size.height / 2.);
         let sublayers = unsafe { root.sublayers() }.map(|layers| layers.to_vec()).unwrap_or_default();
-        for layer in &sublayers {
-            layer.setFrame(frame);
-            for inner in unsafe { layer.sublayers() }.map(|l| l.to_vec()).unwrap_or_default() {
-                inner.setFrame(frame);
+        if frame_changed {
+            layers.setFrame(frame);
+            root.setCornerRadius(frame.size.height / 2.);
+            for layer in &sublayers {
+                layer.setFrame(frame);
+                for inner in unsafe { layer.sublayers() }.map(|l| l.to_vec()).unwrap_or_default() {
+                    inner.setFrame(frame);
+                }
             }
         }
-        if root.name().as_deref() == Some(look_name(dark)) {
+        if !look_changed {
             return;
         }
         root.setName(Some(look_name(dark)));
@@ -176,14 +186,23 @@ pub(crate) fn new_selection(mtm: MainThreadMarker, glass: &NSView) -> Retained<N
 
 /// Sizes the selection's backing to `frame` with `radius` corners.
 pub(crate) fn refresh_selection(view: &NSView, frame: NSRect, radius: f64) {
-    let Some(root) = backing(view) else { return };
+    let Some(layers) = view.subviews().firstObject() else { return };
+    let Some(root) = layers.layer() else { return };
     let dark = is_dark(view);
+    let frame_changed = !rects_equal(layers.frame(), frame);
+    let radius_changed = (root.cornerRadius() - radius).abs() > 0.01;
+    let look_changed = root.name().as_deref() != Some(look_name(dark));
+    if !frame_changed && !radius_changed && !look_changed {
+        return;
+    }
     without_animation(|| {
-        if let Some(layers) = view.subviews().firstObject() {
+        if frame_changed {
             layers.setFrame(frame);
         }
-        root.setCornerRadius(radius);
-        if root.name().as_deref() == Some(look_name(dark)) {
+        if radius_changed {
+            root.setCornerRadius(radius);
+        }
+        if !look_changed {
             return;
         }
         root.setName(Some(look_name(dark)));

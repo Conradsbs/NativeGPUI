@@ -32,6 +32,8 @@ pub struct SurfaceAnchor(Rc<AnchorState>);
 struct AnchorState {
     bounds: Cell<Option<Bounds<Pixels>>>,
     mask: Cell<Option<Bounds<Pixels>>>,
+    /// `true` for coordinate anchors (`SurfaceAnchor::at`) not painted by `NativeAnchor`.
+    fixed: Cell<bool>,
     tracker: RefCell<Option<Retained<Container>>>,
     popover: RefCell<Option<Weak<NSPopover>>>,
 }
@@ -45,6 +47,7 @@ impl SurfaceAnchor {
         let anchor = Self::default();
         anchor.0.bounds.set(Some(bounds));
         anchor.0.mask.set(Some(bounds));
+        anchor.0.fixed.set(true);
         anchor
     }
 
@@ -95,6 +98,7 @@ impl NativeAnchor {
         self.anchor.0.bounds.set(Some(bounds));
         let mask = window.content_mask().bounds;
         self.anchor.0.mask.set(Some(mask));
+        self.anchor.0.fixed.set(false);
         // Moving a hosted view costs AppKit a layout pass: only a shown popover's anchor follows.
         let tracker = self.anchor.holds_popover().then(|| {
             NativeHost::get(window, cx).place(
@@ -276,16 +280,6 @@ pub fn present_popover(
     let (Some(bounds), Some(mask)) = (anchor.bounds(), anchor.0.mask.get()) else {
         return None;
     };
-    let positioning = anchor.tracker().unwrap_or_else(|| {
-        NativeHost::get(window, cx).place_between_frames(
-            anchor.key(),
-            Layer::Above,
-            None,
-            bounds,
-            mask,
-            new_tracker,
-        )
-    });
     let mtm = MainThreadMarker::new().expect("gpui runs its windows on the main thread");
     let actions = SurfaceActions::new(window, cx);
     let content_size = NSSize::new(spec.size.width.to_f64(), spec.size.height.to_f64());
@@ -300,12 +294,33 @@ pub fn present_popover(
     popover.setContentSize(content_size);
     popover.setBehavior(spec.behavior.into());
     popover.setAnimates(spec.animates);
-    popover.showRelativeToRect_ofView_preferredEdge(
-        positioning.bounds(),
-        &positioning,
-        spec.edge.rect_edge(),
-    );
-    anchor.0.tracker.replace(Some(positioning));
+    if anchor.0.fixed.get() {
+        // A coordinate anchor (`SurfaceAnchor::at`) is never painted by `NativeAnchor`, so a
+        // `NativeHost` slot would be swept on the next frame and dismiss the popover.
+        let host = chrome_host(window);
+        popover.showRelativeToRect_ofView_preferredEdge(
+            native_rect(bounds),
+            &host,
+            spec.edge.rect_edge(),
+        );
+    } else {
+        let positioning = anchor.tracker().unwrap_or_else(|| {
+            NativeHost::get(window, cx).place_between_frames(
+                anchor.key(),
+                Layer::Above,
+                None,
+                bounds,
+                mask,
+                new_tracker,
+            )
+        });
+        popover.showRelativeToRect_ofView_preferredEdge(
+            positioning.bounds(),
+            &positioning,
+            spec.edge.rect_edge(),
+        );
+        anchor.0.tracker.replace(Some(positioning));
+    }
     anchor
         .0
         .popover

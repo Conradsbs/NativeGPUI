@@ -112,6 +112,10 @@ impl Spring {
 }
 
 impl Elastic {
+    pub(crate) fn wheel_from(&mut self, event: &ScrollWheelEvent, handle: &ScrollHandle) {
+        self.wheel(event, handle);
+    }
+
     fn wheel(&mut self, event: &ScrollWheelEvent, handle: &ScrollHandle) {
         if !event.delta.precise() {
             return;

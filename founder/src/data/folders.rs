@@ -130,6 +130,39 @@ impl Folders {
         Some(folder)
     }
 
+    /// Patches calculated folder sizes in-place without re-reading the directory.
+    pub(crate) fn update_sizes(
+        &mut self,
+        id: &'static str,
+        updates: &[(gpui::SharedString, u64)],
+    ) -> bool {
+        if updates.is_empty() {
+            return false;
+        }
+        let Some(folder) = self.cache.get_mut(id) else {
+            return false;
+        };
+        let lookup: HashMap<&str, u64> = updates
+            .iter()
+            .map(|(path, bytes)| (path.as_ref(), *bytes))
+            .collect();
+        let rows = Arc::make_mut(&mut folder.rows);
+        let mut changed = false;
+        for row in rows.iter_mut() {
+            if let Some(&bytes) = lookup.get(row.path.as_ref()) {
+                if row.size == "--" || row.bytes != bytes {
+                    *row = super::row::sized(row, bytes);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            folder.rev = next_rev();
+            self.changed += 1;
+        }
+        changed
+    }
+
     pub(crate) fn changed(&self) -> u64 {
         self.changed
     }

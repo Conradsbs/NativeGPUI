@@ -213,6 +213,15 @@ pub(crate) struct FinderDemo {
     pub(crate) tab_drop_hover: bool,
     /// A dragged tab is over this pane's strip: the gap it would land in.
     pub(crate) tab_insert: Option<usize>,
+    /// Files dragged from another pane (or folder) are hovering over this pane's body.
+    pub(crate) pane_drop_hover: bool,
+    /// Last quantized Google Drive upload progress pushed to the sidebar pie indicator.
+    pub(crate) drive_sidebar_bucket: Option<i16>,
+    /// Row currently hovered inside a Google Drive folder (for crisp quick-action highlight).
+    pub(crate) hovered_drive_row: Option<SharedString>,
+    /// Transient inline feedback after clicking a Google Drive quick action (auto-clears after 1.5s).
+    pub(crate) drive_feedback: Option<(SharedString, crate::chrome::drive_banner::DriveFeedback, u64)>,
+    pub(crate) drive_feedback_seq: u64,
 }
 
 impl FinderDemo {
@@ -401,6 +410,11 @@ impl FinderDemo {
             tab_hover: None,
             tab_drop_hover: false,
             tab_insert: None,
+            pane_drop_hover: false,
+            drive_sidebar_bucket: None,
+            hovered_drive_row: None,
+            drive_feedback: None,
+            drive_feedback_seq: 0,
         };
         this.set_order(this.view_sort(this.view));
         this.load_columns();
@@ -462,10 +476,45 @@ impl FinderDemo {
                     }
                 });
             }
-        } else if self.peer_active {
-            self.peer_active = false;
             cx.notify();
+        } else {
+            if self.peer_active {
+                self.peer_active = false;
+                cx.notify();
+            }
+            if let Some(peer) = self.peer.clone() {
+                peer.update(cx, |_, cx| cx.notify());
+            }
         }
+    }
+
+    /// Re-reads any of `dirs` currently held or displayed by the other side of a split window.
+    pub(crate) fn refresh_other_pane(&self, dirs: &[&'static str], cx: &mut Context<Self>) {
+        if dirs.is_empty() {
+            return;
+        }
+        let other = if self.in_pane {
+            self.above.as_ref().and_then(WeakEntity::upgrade)
+        } else {
+            self.peer.clone()
+        };
+        let Some(other) = other else {
+            return;
+        };
+        let dirs: Vec<&'static str> = dirs.to_vec();
+        cx.defer(move |cx| {
+            other.update(cx, |pane, cx| {
+                for dir in dirs {
+                    if pane.here() == dir
+                        || pane.target() == dir
+                        || pane.folders.has(dir)
+                        || pane.expanded.contains(dir)
+                    {
+                        pane.read_folder(dir, cx);
+                    }
+                }
+            });
+        });
     }
 
     /// Opens the split's second list beside this one, or closes whichever side

@@ -261,11 +261,11 @@ pub(crate) fn list_date(seconds: f64, style: usize, relative: bool) -> SharedStr
     })
 }
 
-// Finder's rule for every row: the fullest style whose samples leave 16 pt, else the date alone.
+// Finder's rule for every row: the fullest style whose samples leave breathing room, else the date alone.
 pub(crate) fn date_style(width: f32, size: f32, relative: bool) -> usize {
     let widest = date_samples(size, relative);
     (0..3)
-        .find(|&style| widest[style] + 16. <= width)
+        .find(|&style| widest[style] + 10. <= width)
         .unwrap_or(3)
 }
 

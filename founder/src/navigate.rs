@@ -704,7 +704,9 @@ impl FinderDemo {
 
     pub(crate) fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let chosen = self.chosen_lines();
-        for line in chosen.iter().filter(|line| line.row.dataless) {
+        for line in chosen.iter().filter(|line| {
+            line.row.dataless && !crate::drive::is_workspace_doc(Path::new(line.key.as_ref()))
+        }) {
             let _ = finder_fs::icloud::download(Path::new(line.key.as_ref()));
         }
         let (remote, files) = chosen

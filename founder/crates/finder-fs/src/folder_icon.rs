@@ -18,6 +18,8 @@ pub enum Decoration {
 }
 
 const DECORATION: &CStr = c"com.apple.icon.folder#S";
+const SVG_DECORATION: &CStr = c"com.conradbaulig.cbxfinder.svg";
+const SVG_MAX_BYTES: usize = 256 * 1024;
 
 pub fn read(path: &Path) -> Option<Decoration> {
     let bytes = xattr::get(&crate::c_path(path).ok()?, DECORATION)?;
@@ -35,6 +37,33 @@ pub fn read(path: &Path) -> Option<Decoration> {
     text(ns_string!("sym"))
         .map(Decoration::Symbol)
         .or_else(|| text(ns_string!("emoji")).map(Decoration::Emoji))
+}
+
+pub fn read_svg(path: &Path) -> Option<String> {
+    let bytes = xattr::get(&crate::c_path(path).ok()?, SVG_DECORATION)?;
+    if bytes.is_empty() || bytes.len() > SVG_MAX_BYTES {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+pub fn write_svg(path: &Path, svg: Option<&str>) -> io::Result<()> {
+    let named = crate::c_path(path)?;
+    match svg {
+        Some(svg) => {
+            if svg.len() > SVG_MAX_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "SVG file is larger than 256 KB.",
+                ));
+            }
+            xattr::set(&named, SVG_DECORATION, svg.as_bytes())?;
+            let _ = xattr::remove(&named, DECORATION);
+            let _ = crate::flags::set(path, HAS_CUSTOM_ICON, false);
+            Ok(())
+        }
+        None => xattr::remove(&named, SVG_DECORATION),
+    }
 }
 
 fn json(decoration: &Decoration) -> io::Result<Retained<NSData>> {
@@ -55,8 +84,14 @@ fn json(decoration: &Decoration) -> io::Result<Retained<NSData>> {
 pub fn write(path: &Path, decoration: Option<&Decoration>) -> io::Result<()> {
     let named = crate::c_path(path)?;
     match decoration {
-        Some(decoration) => xattr::set(&named, DECORATION, &json(decoration)?.to_vec())?,
-        None => xattr::remove(&named, DECORATION)?,
+        Some(decoration) => {
+            xattr::set(&named, DECORATION, &json(decoration)?.to_vec())?;
+            let _ = xattr::remove(&named, SVG_DECORATION);
+        }
+        None => {
+            xattr::remove(&named, DECORATION)?;
+            let _ = xattr::remove(&named, SVG_DECORATION);
+        }
     }
     crate::flags::set(path, HAS_CUSTOM_ICON, decoration.is_some())
 }

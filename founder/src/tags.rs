@@ -470,20 +470,29 @@ pub(crate) fn tags_changed_in(dir: &Path) {
     KNOWN.lock().stale(dir);
 }
 
+pub(crate) fn refresh_path(path: &Path) {
+    reread(&path.to_string_lossy());
+    land();
+}
+
 pub(crate) fn retag(
     paths: Vec<PathBuf>,
     write: impl FnOnce(&[PathBuf]) + Send + 'static,
     cx: &App,
 ) {
-    cx.background_executor()
-        .spawn(async move {
-            write(&paths);
-            for path in &paths {
-                reread(&path.to_string_lossy());
-            }
-            land();
-        })
-        .detach();
+    cx.spawn(async move |cx| {
+        cx.background_executor()
+            .spawn(async move {
+                write(&paths);
+                for path in &paths {
+                    reread(&path.to_string_lossy());
+                }
+                land();
+            })
+            .await;
+        cx.update(crate::chrome::sidebar::reload_sidebars);
+    })
+    .detach();
 }
 
 impl FinderDemo {

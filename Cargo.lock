@@ -3042,6 +3042,7 @@ dependencies = [
  "objc2-quick-look-ui",
  "parking_lot",
  "raw-window-handle",
+ "resvg",
 ]
 
 [[package]]

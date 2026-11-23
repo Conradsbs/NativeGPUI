@@ -120,12 +120,16 @@ impl FinderDemo {
         after: After,
         cx: &mut Context<Self>,
     ) {
+        crate::drive_sync::note_local_writes(&results);
         let landed = results.iter().filter_map(|path| parent(path));
+        let mut dirs = Vec::new();
         for dir in touched.iter().map(PathBuf::as_path).chain(landed) {
             let dir = intern_path(dir);
             crate::remote::forget_listings(dir);
             self.read_folder(dir, cx);
+            dirs.push(dir);
         }
+        self.refresh_other_pane(&dirs, cx);
         if after == After::Reveal {
             cx.defer(move |cx| crate::navigate::reveal(&results, cx));
             return;

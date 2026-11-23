@@ -19,17 +19,14 @@ use crate::ui::click_kind;
 use crate::view::overflows;
 use crate::views::list::{ICON_SMALL, detail_text, name_prefix};
 
-/// The narrowest a split pane lets the name column get before it drops columns.
-const SPLIT_NAME_LEAST: f32 = 180.;
-
-const COL_DATE: f32 = 181.;
-const COL_SIZE: f32 = 97.;
-const COL_KIND: f32 = 115.;
-const COL_OPENED: f32 = 200.;
-const COL_TAGS: f32 = 100.;
-const COL_VERSION: f32 = 75.;
-const COL_COMMENTS: f32 = 300.;
-const COL_SHARED_BY: f32 = 200.;
+const COL_DATE: f32 = 96.;
+const COL_SIZE: f32 = 60.;
+const COL_KIND: f32 = 82.;
+const COL_OPENED: f32 = 96.;
+const COL_TAGS: f32 = 75.;
+const COL_VERSION: f32 = 60.;
+const COL_COMMENTS: f32 = 140.;
+const COL_SHARED_BY: f32 = 110.;
 
 pub(crate) const HEADER_H: f32 = 28.;
 pub(crate) const PANE_INSET: f32 = 10.;
@@ -43,13 +40,13 @@ const SORT_INSET: f32 = 5.;
 const SORT_TOP: f32 = 10.;
 
 const NAME_FIT: f32 = 14.;
-const NAME_FIT_LEAST: f32 = 128.;
-const NAME_FIT_PER_POINT: f32 = 5.;
-const NAME_OPEN_LEAST: f32 = 206.;
-const SIZE_FIT: f32 = 18.;
-const SIZE_FIT_LEAST: f32 = 75.;
-const KIND_FIT: f32 = 24.;
-const KIND_FIT_LEAST: f32 = 66.;
+const NAME_FIT_LEAST: f32 = 64.;
+const NAME_FIT_PER_POINT: f32 = 2.5;
+const NAME_OPEN_LEAST: f32 = 120.;
+const SIZE_FIT: f32 = 14.;
+const SIZE_FIT_LEAST: f32 = 56.;
+const KIND_FIT: f32 = 18.;
+const KIND_FIT_LEAST: f32 = 56.;
 const COL_MIN_W: f32 = 10.;
 const DIVIDER_GRAB: f32 = 5.;
 const DIVIDER_LEAD: f32 = 3.;
@@ -57,6 +54,25 @@ const PRESS_ALPHA: f32 = 0.31;
 
 fn name_least(size: f32, icon: f32) -> f32 {
     PANE_INSET + NAME_FIT_LEAST + icon - ICON_SMALL + NAME_FIT_PER_POINT * size
+}
+
+/// Compact floor used only when squeezing columns to fit a narrow pane; manual
+/// dragging can still narrow a column down to `COL_MIN_W` or widen it past the
+/// viewport to scroll horizontally.
+fn squeeze_min(column: Column) -> f32 {
+    match column {
+        Column::Size => 44.,
+        Column::Version => 42.,
+        Column::Tags => 50.,
+        Column::Kind | Column::Application => 56.,
+        Column::Modified
+        | Column::Created
+        | Column::Added
+        | Column::Opened
+        | Column::Comments
+        | Column::SharedBy => 60.,
+        Column::Name => NAME_FIT_LEAST,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -210,27 +226,54 @@ impl FinderDemo {
         self.list_span = span;
     }
 
-    /// How many of the columns show. A split pane is too narrow for all of
-    /// them: it keeps the leading ones that fit beside a readable name, and
-    /// the rest come back as the pane widens.
+    /// All enabled columns always show — never dropped in narrow panes; if they
+    /// exceed `list_room`, horizontal scrolling reveals the rest.
     pub(crate) fn fitting_columns(&self) -> usize {
-        if !self.split_shown() {
-            return self.list_columns.len();
+        self.list_columns.len()
+    }
+
+    /// Tries to squeeze Name and property columns into `list_room` (down to
+    /// their compact `squeeze_min` floors) so 3-4 properties fit even in tight
+    /// space. If still wider than `list_room`, they overflow cleanly and scroll
+    /// horizontally.
+    fn squeeze_columns_to_fit(&mut self) {
+        if self.list_room <= 0. || self.list_columns.is_empty() {
+            return;
         }
-        let mut room = self.list_room - PANE_INSET - self.name_min_w().max(SPLIT_NAME_LEAST);
-        let mut count = 0;
-        for spec in &self.list_columns {
-            room -= spec.width;
-            if room < 0. {
-                break;
+        let min_name = self.name_min_w();
+        let overhead = PANE_INSET + LAST_EXTRA;
+        let detail_sum: f32 = self.list_columns.iter().map(|spec| spec.width).sum();
+        let avail_for_details = self.list_room - overhead - min_name;
+        if detail_sum <= avail_for_details {
+            self.name_w = (self.list_room - overhead - detail_sum).max(min_name);
+            return;
+        }
+        self.name_w = min_name;
+        let floors: Vec<f32> = self
+            .list_columns
+            .iter()
+            .map(|spec| squeeze_min(spec.column).min(spec.width))
+            .collect();
+        let floor_sum: f32 = floors.iter().sum();
+        let target = avail_for_details.max(floor_sum);
+        let reducible: f32 = self
+            .list_columns
+            .iter()
+            .zip(&floors)
+            .map(|(spec, &floor)| (spec.width - floor).max(0.))
+            .sum();
+        if reducible > 0. {
+            let need = (detail_sum - target).clamp(0., reducible);
+            let ratio = need / reducible;
+            for (spec, &floor) in self.list_columns.iter_mut().zip(&floors) {
+                let slack = (spec.width - floor).max(0.);
+                spec.width = (spec.width - slack * ratio).max(floor).round();
             }
-            count += 1;
         }
-        count
     }
 
     pub(crate) fn shown_columns(&self) -> Vec<ColumnSpec> {
-        let mut columns = self.list_columns[..self.fitting_columns()].to_vec();
+        let mut columns = self.list_columns.clone();
         if let Some(last) = columns.last_mut() {
             last.width += LAST_EXTRA;
         }
@@ -244,6 +287,9 @@ impl FinderDemo {
                 _ => self.persist_columns(),
             }
         }
+        let scroll_x =
+            (f32::from(self.hscroll.offset().x + self.bands.sideways.shown().x) * 4.).round()
+                as i32;
         let look = HeaderLook {
             columns: self.shown_columns(),
             here: self.here(),
@@ -263,6 +309,7 @@ impl FinderDemo {
                 ..palette.label
             },
             surface: palette.surface,
+            scroll_x,
         };
         let (band, fresh) = match &self.header {
             Some(band) if band.read(cx).look == look => (band.clone(), false),
@@ -408,35 +455,64 @@ impl FinderDemo {
     pub(crate) fn load_columns(&mut self) {
         let here = self.columns_home();
         self.list_columns = columns_for(here);
+        let mut manually_widened = false;
         for spec in &mut self.list_columns {
-            spec.width = prefs::list_column_width(here, spec.column)
-                .unwrap_or_else(|| ColumnSpec::of(spec.column).width);
+            let default = ColumnSpec::of(spec.column).width;
+            if let Some(kept) = prefs::list_column_width(here, spec.column) {
+                spec.width = kept.max(COL_MIN_W);
+                if kept > default + 1. {
+                    manually_widened = true;
+                }
+            } else {
+                spec.width = default;
+            }
         }
-        let least = self.name_min_w().max(PANE_INSET + NAME_OPEN_LEAST);
-        self.name_w =
-            prefs::list_column_width(here, Column::Name).map_or(least, |kept| kept.max(least));
-        let fill = self.list_room - self.list_content_w() + self.name_w;
-        if fill >= least {
-            self.name_w = fill;
+        let least = self.name_min_w();
+        let open_least = least.max(PANE_INSET + NAME_OPEN_LEAST);
+        self.name_w = match prefs::list_column_width(here, Column::Name) {
+            Some(kept) => {
+                if kept > open_least + 1. {
+                    manually_widened = true;
+                }
+                kept.max(least)
+            }
+            None => open_least,
+        };
+        if self.list_room > 0. {
+            let fill = self.list_room - self.list_content_w() + self.name_w;
+            if fill >= least {
+                self.name_w = fill;
+            } else if !manually_widened {
+                self.squeeze_columns_to_fit();
+            }
         }
         self.list_span = self.list_room;
     }
 
     pub(crate) fn toggle_column(&mut self, column: Column, cx: &mut Context<Self>) {
         let read = self.wants_extras();
-        match self
+        let added = match self
             .list_columns
             .iter()
             .position(|spec| spec.column == column)
         {
             Some(index) => {
                 self.list_columns.remove(index);
+                false
             }
-            None => self.list_columns.push(ColumnSpec::of(column)),
-        }
+            None => {
+                self.list_columns.push(ColumnSpec::of(column));
+                true
+            }
+        };
         self.persist_columns();
-        self.list_span = f32::NAN;
-        self.fit_name_column();
+        if added && self.list_room > 0. {
+            self.squeeze_columns_to_fit();
+            self.list_span = self.list_room;
+        } else {
+            self.list_span = f32::NAN;
+            self.fit_name_column();
+        }
         if !read && self.wants_extras() {
             self.resort((self.sort, self.ascending), cx);
         }
@@ -493,6 +569,7 @@ struct HeaderLook {
     carried: Option<(Column, f32)>,
     wash: Hsla,
     surface: Hsla,
+    scroll_x: i32,
 }
 
 pub(crate) struct HeaderBand {
@@ -696,4 +773,45 @@ fn fit_width(
         |row, text_w| row.0 + text_w + margin,
     );
     widest.ceil().max(least)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn squeeze_fits_four_properties_in_narrow_pane() {
+        let mut columns = vec![
+            ColumnSpec::of(Column::Size),
+            ColumnSpec::of(Column::Added),
+            ColumnSpec::of(Column::Modified),
+            ColumnSpec::of(Column::Kind),
+        ];
+        let list_room = 420.;
+        let min_name = name_least(13., ICON_SMALL);
+        let overhead = PANE_INSET + LAST_EXTRA;
+        let detail_sum: f32 = columns.iter().map(|spec| spec.width).sum();
+        let avail_for_details = list_room - overhead - min_name;
+        assert!(detail_sum > avail_for_details);
+
+        let floors: Vec<f32> = columns
+            .iter()
+            .map(|spec| squeeze_min(spec.column).min(spec.width))
+            .collect();
+        let floor_sum: f32 = floors.iter().sum();
+        let target = avail_for_details.max(floor_sum);
+        let reducible: f32 = columns
+            .iter()
+            .zip(&floors)
+            .map(|(spec, &floor)| (spec.width - floor).max(0.))
+            .sum();
+        let need = (detail_sum - target).clamp(0., reducible);
+        let ratio = need / reducible;
+        for (spec, &floor) in columns.iter_mut().zip(&floors) {
+            let slack = (spec.width - floor).max(0.);
+            spec.width = (spec.width - slack * ratio).max(floor).round();
+        }
+        let total = min_name + columns.iter().map(|spec| spec.width).sum::<f32>() + overhead;
+        assert!(total <= list_room + 4., "total {total} should squeeze into {list_room}");
+    }
 }

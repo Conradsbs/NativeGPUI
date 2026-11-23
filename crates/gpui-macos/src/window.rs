@@ -3088,10 +3088,11 @@ extern "C" fn handle_view_event(this: &Object, _: Sel, native_event: id) {
             window_state.lock().event_callback = Some(callback);
             // Draw the frame this event dirtied now, inside the event, so the refresh it lands
             // in follows the event's time and not whether it beat the display link's tick. A
-            // trackpad reports at 125 Hz against a 120 Hz display; a frame drawn only at the
-            // tick shows stall-and-double-step pairs whenever the two cross.
+            // trackpad reports at 125 Hz (8 ms) against a 120 Hz display (8.3 ms); pacing at 7 ms
+            // keeps every trackpad beat in-event while preventing high-rate mouse drags from
+            // exhausting CAMetalLayer's drawables under presents_with_transaction.
             let mut lock = window_state.lock();
-            if lock.last_input_frame.elapsed() >= Duration::from_millis(3) {
+            if lock.frame_requested && lock.last_input_frame.elapsed() >= Duration::from_millis(7) {
                 lock.last_input_frame = Instant::now();
                 drop(lock);
                 frame(this as *const Object as *mut c_void);
@@ -3549,10 +3550,13 @@ fn frame(view: *mut c_void) -> bool {
     });
     let mut lock = window_state.lock();
     lock.request_frame_callback = Some(callback);
-    let busy = lock.frame_requested || lock.presented;
+    let presented = lock.presented;
+    let busy = lock.frame_requested || presented;
     drop(lock);
-    unsafe {
-        let _: () = msg_send![class!(CATransaction), flush];
+    if presented {
+        unsafe {
+            let _: () = msg_send![class!(CATransaction), flush];
+        }
     }
     busy
 }

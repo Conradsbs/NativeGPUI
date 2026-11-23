@@ -2,7 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
 use finder_fs::entry::{Entry, EntryKind};
 use finder_fs::kind;
@@ -20,8 +22,11 @@ use super::volumes::{special, volume_at};
 use crate::locations::SHARED;
 
 const WEIGHTS_HELD: usize = 4096;
+const FOLDER_WEIGH_ENTRIES: usize = 25_000;
+const FOLDER_WEIGH_TIME: Duration = Duration::from_millis(120);
 
-static WEIGHTS: LazyLock<Mutex<HashMap<(SharedString, u64), u64>>> = LazyLock::new(Mutex::default);
+static WEIGHTS: LazyLock<Mutex<HashMap<(SharedString, u64), Option<u64>>>> =
+    LazyLock::new(Mutex::default);
 
 #[derive(Clone)]
 pub(crate) struct Line {
@@ -282,9 +287,16 @@ fn target_of(path: &str) -> (Option<&'static str>, bool) {
     )
 }
 
+pub(crate) fn weight_known(path: &SharedString, modified: f64) -> bool {
+    WEIGHTS
+        .lock()
+        .unwrap()
+        .contains_key(&(path.clone(), modified.to_bits()))
+}
+
 pub(crate) fn weigh(path: &SharedString, modified: f64) -> u64 {
     let key = (path.clone(), modified.to_bits());
-    if let Some(&bytes) = WEIGHTS.lock().unwrap().get(&key) {
+    if let Some(Some(bytes)) = WEIGHTS.lock().unwrap().get(&key).copied() {
         return bytes;
     }
     let bytes = finder_fs::ops::walk_size(Path::new(&**path));
@@ -292,8 +304,33 @@ pub(crate) fn weigh(path: &SharedString, modified: f64) -> u64 {
     if weights.len() >= WEIGHTS_HELD {
         weights.clear();
     }
-    weights.insert(key, bytes);
+    weights.insert(key, Some(bytes));
     bytes
+}
+
+/// Lightweight bounded folder weigh for list-view previews.
+/// Caches `None` when a folder exceeds the entry/time budget so it isn't retried until modified,
+/// but never poisons the cache on cancellation.
+pub(crate) fn weigh_bounded(path: &SharedString, modified: f64, cancel: &AtomicBool) -> Option<u64> {
+    let key = (path.clone(), modified.to_bits());
+    if let Some(cached) = WEIGHTS.lock().unwrap().get(&key).copied() {
+        return cached;
+    }
+    let found = finder_fs::ops::walk_size_bounded(
+        Path::new(&**path),
+        FOLDER_WEIGH_ENTRIES,
+        FOLDER_WEIGH_TIME,
+        cancel,
+    );
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut weights = WEIGHTS.lock().unwrap();
+    if weights.len() >= WEIGHTS_HELD {
+        weights.clear();
+    }
+    weights.insert(key, found);
+    found
 }
 
 // A change deep inside a folder keeps the folder's date.
@@ -302,7 +339,7 @@ pub(crate) fn unweigh(dirs: &[PathBuf]) {
     weights.retain(|(path, _), _| !dirs.iter().any(|dir| dir.starts_with(&**path)));
 }
 
-fn sized(row: &Row, bytes: u64) -> Arc<Row> {
+pub(crate) fn sized(row: &Row, bytes: u64) -> Arc<Row> {
     Arc::new(Row {
         size: byte_string(bytes).into(),
         bytes,
@@ -326,7 +363,7 @@ pub(crate) fn weighed_folders(rows: &mut [Arc<Row>]) {
         .iter_mut()
         .filter(|row| row.is_folder() && row.size == "--")
     {
-        if let Some(&bytes) = weights.get(&(row.path.clone(), row.modified_at.to_bits())) {
+        if let Some(Some(bytes)) = weights.get(&(row.path.clone(), row.modified_at.to_bits())).copied() {
             *row = sized(row, bytes);
         }
     }

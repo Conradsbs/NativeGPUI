@@ -62,6 +62,7 @@ pub(crate) enum Act {
     OpenTab(&'static str),
     OpenWindowAt(&'static str),
     AddToDock(&'static str),
+    CustomizeFolder(&'static str),
     Enclosing(&'static str),
     RemoveFromSidebar(&'static str),
     TagColor(&'static str, u8),
@@ -78,6 +79,7 @@ pub(crate) enum Act {
     DriveOpen,
     DriveShare,
     DriveLink,
+    DriveDownloadLink,
     DriveShortcut,
     DriveVersions,
 }
@@ -221,6 +223,7 @@ impl FinderDemo {
                     self.complain(&error);
                 }
             }
+            Act::CustomizeFolder(id) => self.customize_folder_at(id, window, cx),
             Act::Enclosing(id) => self.show_enclosing(id, window, cx),
             Act::RemoveFromSidebar(id) => self.remove_from_sidebar(id, cx),
             Act::TagColor(name, color) => self.recolor_tag(name, color, cx),
@@ -236,9 +239,8 @@ impl FinderDemo {
             Act::Slideshow => self.slideshow(window, cx),
             Act::Toggle(column) => self.toggle_column(column, cx),
             Act::Quick(act) => self.run_quick(act, cx),
-            Act::DownloadNow => crate::drive::download_now(&self.paths()),
-            Act::DriveOffline => crate::drive::download_now(&self.paths()),
-            Act::DriveOnline => crate::drive::remove_downloads(&self.paths()),
+            Act::DownloadNow | Act::DriveOffline => self.cloud_transfer(true, cx),
+            Act::DriveOnline => self.cloud_transfer(false, cx),
             Act::DriveOpen | Act::DriveShare | Act::DriveShortcut | Act::DriveVersions => {
                 let mode = match act {
                     Act::DriveShare => "share",
@@ -253,8 +255,39 @@ impl FinderDemo {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(link));
                 }
             }
+            Act::DriveDownloadLink => {
+                if let Some(links) = self.drive_download_links() {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(links));
+                }
+            }
         }
         cx.notify();
+    }
+
+    fn cloud_transfer(&mut self, download: bool, cx: &mut Context<Self>) {
+        let paths = self.paths();
+        if paths.is_empty() {
+            return;
+        }
+        let here = self.here();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .spawn(async move {
+                    if download {
+                        crate::drive::download_now_sync(&paths);
+                    } else {
+                        crate::drive::remove_downloads_sync(&paths);
+                    }
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.read_folder(here, cx);
+                this.refresh_other_pane(&[here], cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn open_in_drive(&mut self, mode: &str, cx: &mut Context<Self>) {
@@ -269,6 +302,110 @@ impl FinderDemo {
     fn drive_link(&self) -> Option<String> {
         let path = self.paths().into_iter().next()?;
         crate::drive::web_url(&path, path.is_dir())
+    }
+
+    fn drive_download_links(&self) -> Option<String> {
+        let urls: Vec<String> = self
+            .paths()
+            .into_iter()
+            .filter_map(|path| crate::drive::download_url(&path, path.is_dir()))
+            .collect();
+        (!urls.is_empty()).then(|| urls.join("\n"))
+    }
+
+    pub(crate) fn flash_drive_feedback(
+        &mut self,
+        key: SharedString,
+        kind: crate::chrome::drive_banner::DriveFeedback,
+        cx: &mut Context<Self>,
+    ) {
+        self.drive_feedback_seq = self.drive_feedback_seq.wrapping_add(1);
+        let seq = self.drive_feedback_seq;
+        self.drive_feedback = Some((key, kind, seq));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1500))
+                .await;
+            this.update(cx, |this, cx| {
+                if this.drive_feedback.as_ref().is_some_and(|(_, _, s)| *s == seq) {
+                    this.drive_feedback = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn copy_drive_download_link_for(
+        &mut self,
+        key: SharedString,
+        is_dir: bool,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::chrome::drive_banner::DriveFeedback;
+        match crate::drive::download_url(Path::new(key.as_ref()), is_dir) {
+            Some(url) => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(url));
+                self.flash_drive_feedback(key, DriveFeedback::CopiedDownload, cx);
+            }
+            None => {
+                self.flash_drive_feedback(key, DriveFeedback::Unavailable, cx);
+            }
+        }
+    }
+
+    pub(crate) fn copy_drive_share_link_for(
+        &mut self,
+        key: SharedString,
+        is_dir: bool,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::chrome::drive_banner::DriveFeedback;
+        match crate::drive::web_url(Path::new(key.as_ref()), is_dir) {
+            Some(url) => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(url));
+                self.flash_drive_feedback(key, DriveFeedback::CopiedLink, cx);
+            }
+            None => {
+                self.flash_drive_feedback(key, DriveFeedback::Unavailable, cx);
+            }
+        }
+    }
+
+    pub(crate) fn open_drive_web_for(
+        &mut self,
+        key: SharedString,
+        is_dir: bool,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::chrome::drive_banner::DriveFeedback;
+        match crate::drive::open_web(Path::new(key.as_ref()), is_dir, "open") {
+            Some(url) => cx.open_url(&url),
+            None => self.flash_drive_feedback(key, DriveFeedback::Unavailable, cx),
+        }
+    }
+
+    pub(crate) fn download_drive_offline_for(&mut self, key: SharedString, cx: &mut Context<Self>) {
+        use crate::chrome::drive_banner::DriveFeedback;
+        let path = PathBuf::from(key.as_ref());
+        let here = self.here();
+        self.flash_drive_feedback(key, DriveFeedback::Downloading, cx);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .spawn(async move {
+                    crate::drive::download_now_sync(&[path]);
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.read_folder(here, cx);
+                this.refresh_other_pane(&[here], cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub(crate) fn new_folder(&mut self, cx: &mut Context<Self>) {

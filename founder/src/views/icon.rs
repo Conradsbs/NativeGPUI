@@ -10,7 +10,8 @@ use finder_fs::ds_store::{self, Background, IconOptions, IconView};
 use finder_fs::sort::name_cmp;
 use gpui::{
     AnyElement, App, Div, ExternalPaths, Hsla, MouseButton, MouseDownEvent, Pixels, Point, Rgba,
-    ScrollHandle, SharedString, Size, TextAlign, Window, div, img, point, prelude::*, px, size,
+    ScrollHandle, SharedString, Size, TextAlign, WeakEntity, Window, div, img, point, prelude::*,
+    px, size,
 };
 use native_gpui::native_tooltip;
 use native_gpui::tokens::{SystemColor, system_color};
@@ -879,19 +880,23 @@ impl Grid {
 
 pub(crate) struct TileDrag {
     key: SharedString,
+    from: WeakEntity<FinderDemo>,
 }
 
 impl KeyDrag for TileDrag {
     fn key(&self) -> &SharedString {
         &self.key
     }
+
+    fn from(&self) -> &WeakEntity<FinderDemo> {
+        &self.from
+    }
 }
 
 struct Ghost {
     line: Line,
+    art: crate::art::Art,
     options: Options,
-    scale: f32,
-    previews: bool,
     look: Look,
     tags: Vec<RowTag>,
     info: Option<SharedString>,
@@ -899,11 +904,10 @@ struct Ghost {
 
 impl Render for Ghost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let art = item_art(&self.line.row, self.options.size, self.scale, self.previews);
         tile(
             &self.line,
             self.options,
-            art,
+            self.art.element(self.options.size),
             self.look,
             true,
             &self.tags,
@@ -959,7 +963,13 @@ fn tile(
                 .bg(look.backdrop),
         );
     }
-    let icon = icon.child(art_at(marked(&line.row, size, art), size, anchor));
+    let icon = icon
+        .child(art_at(marked(&line.row, size, art), size, anchor))
+        .when_some(crate::drive_sync::file_state_for(&line.key), |el, upload| {
+            el.child(crate::chrome::drive_banner::icon_upload_overlay(
+                &upload, size,
+            ))
+        });
 
     let dots = tag_dots_w(tags);
     let room = if options.bottom {
@@ -1178,6 +1188,7 @@ impl FinderDemo {
                 .on_drag(
                     TileDrag {
                         key: line.key.clone(),
+                        from: this.clone(),
                     },
                     {
                         let this = this.clone();
@@ -1188,11 +1199,16 @@ impl FinderDemo {
                                 this.icons.dragging = Some(key);
                             })
                             .ok();
+                            let art = crate::art::item_art_cached(
+                                &line.row,
+                                options.size,
+                                scale,
+                                paint.previews,
+                            );
                             cx.new(|_| Ghost {
                                 line: line.clone(),
+                                art,
                                 options,
-                                scale,
-                                previews: paint.previews,
                                 look,
                                 tags: carried.clone(),
                                 info: info.clone(),
@@ -1226,10 +1242,17 @@ impl FinderDemo {
         let dropped = layout.clone();
         let drop_scroll = scroll.clone();
         let this_drop = this.clone();
-        canvas = canvas.on_drop(move |drag: &TileDrag, window, cx| {
-            if !dropped.tiles.iter().any(|(key, _)| key == &drag.key) {
-                return;
-            }
+        let this_can = this.clone();
+        canvas = canvas
+            .can_drop(move |value, _, _| {
+                value
+                    .downcast_ref::<TileDrag>()
+                    .is_some_and(|drag| drag.from == this_can)
+            })
+            .on_drop(move |drag: &TileDrag, window, cx| {
+                if !dropped.tiles.iter().any(|(key, _)| key == &drag.key) {
+                    return;
+                }
             let landed = window.mouse_position()
                 - drop_scroll.bounds().origin
                 - drop_scroll.offset()

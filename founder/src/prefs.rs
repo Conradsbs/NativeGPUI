@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use finder_fs::ds_store::{Background, IconOptions};
@@ -10,6 +10,7 @@ use objc2_foundation::{
     NSArray, NSData, NSDictionary, NSJSONReadingOptions, NSJSONSerialization, NSJSONWritingOptions,
     NSKeyedUnarchiver, NSMutableDictionary, NSNumber, NSObject, NSString, NSURL, NSUserDefaults,
 };
+use parking_lot::RwLock;
 
 use crate::chrome::scope_bar::{THIS_FOLDER, THIS_MAC};
 use crate::data::Column;
@@ -17,6 +18,7 @@ use crate::view::{COLUMN_VIEW, GALLERY_VIEW, ICON_VIEW, LIST_VIEW};
 
 const VIEW: &str = "ng.finder.view";
 const SIDEBAR: &str = "sidebar.json";
+const SIDEBAR_ICONS: &str = "sidebar-icons.json";
 const SCOPE: &str = "ng.finder.search.scope";
 const LOOKS_SHARED: &str = "ng.finder.looks.shared";
 const SORT_KEYS: [&str; 5] = [
@@ -419,6 +421,145 @@ pub(crate) fn removed(group: &str) -> Vec<String> {
 
 pub(crate) fn set_removed(group: &str, ids: &[&str]) {
     write_list(&format!("removed.{group}"), ids);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SidebarArt {
+    Symbol(String),
+    Emoji(String),
+    Svg(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SidebarIconPref {
+    pub(crate) art: Option<SidebarArt>,
+    /// Finder tag color index `1..=7`, or `Some(0)` to explicitly clear color when disk tags
+    /// cannot be modified.
+    pub(crate) color: Option<u8>,
+}
+
+impl SidebarIconPref {
+    fn is_empty(&self) -> bool {
+        self.art.is_none() && self.color.is_none()
+    }
+}
+
+static SIDEBAR_ICONS_CACHE: LazyLock<RwLock<HashMap<String, SidebarIconPref>>> =
+    LazyLock::new(|| RwLock::new(read_sidebar_icons(&sidebar_icons_path())));
+
+fn sidebar_icons_path() -> PathBuf {
+    crate::store().join(SIDEBAR_ICONS)
+}
+
+fn read_sidebar_icons(path: &Path) -> HashMap<String, SidebarIconPref> {
+    let ns_path = NSString::from_str(&path.to_string_lossy());
+    let Some(map) = NSData::dataWithContentsOfFile(&ns_path)
+        .and_then(|data| {
+            NSJSONSerialization::JSONObjectWithData_options_error(
+                &data,
+                NSJSONReadingOptions::empty(),
+            )
+            .ok()
+        })
+        .and_then(|object| object.downcast::<NSDictionary>().ok())
+    else {
+        return HashMap::new();
+    };
+    map.keys()
+        .filter_map(|key| {
+            let id = as_string(&key)?;
+            let entry = map.objectForKey(&key)?.downcast::<NSDictionary>().ok()?;
+            let art = value(&entry, "svg")
+                .and_then(|v| as_string(&v))
+                .filter(|s| !s.is_empty())
+                .map(SidebarArt::Svg)
+                .or_else(|| {
+                    value(&entry, "symbol")
+                        .and_then(|v| as_string(&v))
+                        .filter(|s| !s.is_empty())
+                        .map(SidebarArt::Symbol)
+                })
+                .or_else(|| {
+                    value(&entry, "emoji")
+                        .and_then(|v| as_string(&v))
+                        .filter(|s| !s.is_empty())
+                        .map(SidebarArt::Emoji)
+                });
+            let color = value(&entry, "color")
+                .and_then(|v| as_f64(&v))
+                .and_then(|n| u8::try_from(n.round() as i64).ok())
+                .filter(|&c| c <= 7);
+            let pref = SidebarIconPref { art, color };
+            (!pref.is_empty()).then_some((id, pref))
+        })
+        .collect()
+}
+
+fn write_sidebar_icons(path: &Path, kept: &HashMap<String, SidebarIconPref>) {
+    let mut root_keys: Vec<Retained<NSString>> = Vec::new();
+    let mut root_vals: Vec<Retained<NSDictionary<NSString, AnyObject>>> = Vec::new();
+    for (id, pref) in kept {
+        if pref.is_empty() {
+            continue;
+        }
+        let mut keys: Vec<Retained<NSString>> = Vec::new();
+        let mut vals: Vec<Retained<AnyObject>> = Vec::new();
+        if let Some(art) = &pref.art {
+            let (k, v) = match art {
+                SidebarArt::Symbol(s) => ("symbol", s.as_str()),
+                SidebarArt::Emoji(s) => ("emoji", s.as_str()),
+                SidebarArt::Svg(s) => ("svg", s.as_str()),
+            };
+            keys.push(NSString::from_str(k));
+            vals.push(Retained::into_super(Retained::into_super(
+                NSString::from_str(v),
+            )));
+        }
+        if let Some(color) = pref.color {
+            keys.push(NSString::from_str("color"));
+            vals.push(Retained::into_super(Retained::into_super(
+                Retained::into_super(NSNumber::new_u8(color)),
+            )));
+        }
+        let key_refs: Vec<&NSString> = keys.iter().map(|k| &**k).collect();
+        let dict = NSDictionary::from_retained_objects(&key_refs, &vals);
+        root_keys.push(NSString::from_str(id));
+        root_vals.push(dict);
+    }
+    let root_key_refs: Vec<&NSString> = root_keys.iter().map(|k| &**k).collect();
+    let root = NSDictionary::from_retained_objects(&root_key_refs, &root_vals);
+    let written = unsafe {
+        NSJSONSerialization::dataWithJSONObject_options_error(
+            &root,
+            NSJSONWritingOptions::PrettyPrinted,
+        )
+    };
+    if let Ok(data) = written {
+        let ns_path = NSString::from_str(&path.to_string_lossy());
+        data.writeToFile_atomically(&ns_path, true);
+    }
+}
+
+pub(crate) fn sidebar_icon(id: &str) -> Option<SidebarIconPref> {
+    SIDEBAR_ICONS_CACHE.read().get(id).cloned()
+}
+
+fn edit_sidebar_icon(id: &str, edit: impl FnOnce(&mut SidebarIconPref)) {
+    let mut cache = SIDEBAR_ICONS_CACHE.write();
+    let mut entry = cache.remove(id).unwrap_or_default();
+    edit(&mut entry);
+    if !entry.is_empty() {
+        cache.insert(id.to_owned(), entry);
+    }
+    write_sidebar_icons(&sidebar_icons_path(), &cache);
+}
+
+pub(crate) fn set_sidebar_icon_art(id: &str, art: Option<SidebarArt>) {
+    edit_sidebar_icon(id, |entry| entry.art = art);
+}
+
+pub(crate) fn set_sidebar_icon_color(id: &str, color: Option<u8>) {
+    edit_sidebar_icon(id, |entry| entry.color = color);
 }
 
 pub(crate) fn tag_list(list: &str) -> Option<Vec<String>> {
@@ -1097,4 +1238,56 @@ pub(crate) fn shows_all_files() -> bool {
 
 pub(crate) fn set_shows_all_files(on: bool) {
     set_setting_on("AppleShowAllFiles", on);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sidebar_icons_round_trip_symbol_emoji_svg_and_color() {
+        let path = std::env::temp_dir().join(format!(
+            "founder-sidebar-icons-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        let mut map = HashMap::new();
+        map.insert(
+            "recents".to_owned(),
+            SidebarIconPref {
+                art: Some(SidebarArt::Symbol("sparkles".into())),
+                color: Some(4),
+            },
+        );
+        map.insert(
+            "/Applications".to_owned(),
+            SidebarIconPref {
+                art: Some(SidebarArt::Svg(
+                    "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>".into(),
+                )),
+                color: Some(3),
+            },
+        );
+        map.insert(
+            "airdrop:".to_owned(),
+            SidebarIconPref {
+                art: Some(SidebarArt::Emoji("🚀".into())),
+                color: None,
+            },
+        );
+        map.insert(
+            "/".to_owned(),
+            SidebarIconPref {
+                art: None,
+                color: Some(0),
+            },
+        );
+
+        write_sidebar_icons(&path, &map);
+        let loaded = read_sidebar_icons(&path);
+        assert_eq!(loaded, map);
+
+        let _ = std::fs::remove_file(&path);
+    }
 }

@@ -18,8 +18,8 @@ pub(crate) use self::paths::{intern, intern_path, join, split_key};
 pub(crate) use self::row::{
     Column, Facts, GROUP_KEYS, Line, Order, Row, SORT_KEYS, SORT_TITLES, bytes_of, early_artwork,
     facts_of, folder_artwork, hit_row, icloud_rows, is_trash, kind_at, modified_at, path_line,
-    read_extras, read_sharers, recent_rows, rows_at, rows_of, tagged_rows, unweigh, weigh,
-    weigh_packages, weighed_folders,
+    read_extras, read_sharers, recent_rows, rows_at, rows_of, tagged_rows, unweigh,
+    weigh_bounded, weigh_packages, weighed_folders, weight_known,
 };
 pub(crate) use self::volumes::{
     ask_servers_once_drawn, available_bytes, follow_volumes, is_volume_root, mounts_changed,

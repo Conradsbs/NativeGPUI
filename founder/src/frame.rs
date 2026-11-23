@@ -17,7 +17,6 @@ use crate::app::{FinderDemo, LIST_CONTEXT};
 use crate::chrome::path_bar::PATH_H;
 use crate::chrome::surface::{band_edge, toolbar_rule};
 use crate::dragdrop::{RowDrag, SplitDrag};
-use crate::elastic::stretching;
 use crate::menus::{self, ZoomIn, ZoomOut};
 use crate::palette::Palette;
 use crate::preview::{LIST_MIN_W, RESIZE_EDGE};
@@ -113,6 +112,15 @@ impl Render for FinderDemo {
         self.sync_window_min();
         self.sync_stats(cx);
         self.sync_sidebar();
+        crate::drive_sync::watch_path(std::path::Path::new(self.here()));
+        let drive_bucket = crate::drive_sync::sidebar_progress_bucket();
+        if self.drive_sidebar_bucket != drive_bucket {
+            self.drive_sidebar_bucket = drive_bucket;
+            self.update_sidebar();
+        }
+        if crate::drive_sync::is_active() {
+            window.request_animation_frame();
+        }
         self.shown_hero.set(None);
         self.sync_preview_window(window, cx);
         self.spring_tick(window, cx);
@@ -147,6 +155,7 @@ impl Render for FinderDemo {
         // Like Finder's, they sit beside the sidebar, never beneath its glass.
         let bar_inset = metrics.left;
         let bar_width = window.viewport_size().width - metrics.right - bar_inset;
+        let drive_upload_bar = crate::chrome::drive_banner::drive_upload_banner(bar_width);
         let status_bar = if self.status_bar_shown {
             Some(match &active {
                 Some(peer) => peer.update(cx, |peer, cx| peer.status_bar(bar_width, cx)),
@@ -194,13 +203,25 @@ impl Render for FinderDemo {
         let viewport = window.viewport_size();
         let peer = self.peer.clone();
         let tab_drop = self.tab_drop_zone(f32::from(metrics.top), cx);
+        let left_active = active.is_none();
         let strip = self.tab_strip_shown().then(|| {
             let inner = f32::from(viewport.width - metrics.left - metrics.right);
             let share = if peer.is_some() { 1. - self.peer_frac } else { 1. };
             (
                 list_view,
-                self.tab_strip(inner * share, cx),
+                self.tab_strip(inner * share, left_active, cx),
             )
+        });
+        let left_drop_ring = self.pane_drop_hover.then(|| {
+            div()
+                .absolute()
+                .top(metrics.top)
+                .bottom_0()
+                .left(if list_view { metrics.left } else { px(0.) })
+                .right_0()
+                .border_2()
+                .border_color(tokens::system_color(tokens::SystemColor::ControlAccent).opacity(0.65))
+                .rounded(px(8.))
         });
         let strip_top = metrics.top - px(crate::chrome::pane_tabs::STRIP_H);
         let split_inner = f32::from(viewport.width - metrics.left - metrics.right);
@@ -317,14 +338,15 @@ impl Render for FinderDemo {
                                         ))
                                         .on_drag_move(cx.listener(Self::hand_off_drag::<RowDrag>))
                                         .on_drag_move(cx.listener(Self::hand_off_drag::<TileDrag>))
+                                        .on_drop(cx.listener(Self::drag_dropped::<RowDrag>))
+                                        .on_drop(cx.listener(Self::drag_dropped::<TileDrag>))
                                         .on_drop(cx.listener(Self::files_dropped))
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(|this, _, window, cx| {
                                                 // The sidebar is an NSView; bare keys only reach on_key from GPUI's.
                                                 native_gpui::focus_gpui(window);
-                                                window.focus(&this.focus, cx);
-                                                this.peer_active = false;
+                                                this.activate_pane(window, cx);
                                             }),
                                         )
                                         .flex_1()
@@ -335,6 +357,7 @@ impl Render for FinderDemo {
                                         .when(peer.is_some(), |pane| pane.overflow_hidden())
                                         .relative()
                                         .child(div().flex_1().flex().child(list))
+                                        .children(left_drop_ring)
                                         .children(strip.map(|(under_sidebar, strip)| {
                                             div()
                                                 .absolute()
@@ -361,13 +384,15 @@ impl Render for FinderDemo {
                 )
                 .children(shared_rule)
                 .children(
-                    shared_path_bar
+                    drive_upload_bar
                         .into_iter()
+                        .chain(shared_path_bar)
                         .chain(pathname_bar)
                         .chain(status_bar)
                         .map(|bar| div().flex_none().pl(bar_inset).child(bar)),
                 ),
-        );
+        )
+        .hide_traffic_lights();
         trace_frame(self, began);
         root.into_any_element()
     }
@@ -476,17 +501,31 @@ impl FinderDemo {
         let ruled = header_ruled || (toolbar_ruled && !banded && scope_h == 0.);
         let width = metrics.left + px(self.list_room.max(self.list_content_w()));
         let sideways = self.bands.sideways.shown().x;
-        let scroll_sideways = |scroller: Stateful<Div>, band: Div, cx: &mut Context<Self>| {
-            axis_locked(
+        let scroll_sideways = |scroller: Stateful<Div>, band: Div, lock_axis: bool, cx: &mut Context<Self>| {
+            let scroller = scroller
+                .overflow_x_scroll()
+                .track_scroll(&self.hscroll)
+                .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollWheelEvent, window, cx| {
+                    // Support Shift+wheel on mice/drivers that don't swap delta Y into X.
+                    let delta = event.delta.pixel_delta(window.line_height());
+                    if event.modifiers.shift && delta.x == px(0.) && delta.y != px(0.) {
+                        let max = this.hscroll.max_offset().x;
+                        if max > px(0.) {
+                            let offset = this.hscroll.offset();
+                            let next = (offset.x + delta.y).clamp(-max, px(0.));
+                            this.hscroll.set_offset(gpui::point(next, offset.y));
+                            cx.notify();
+                        }
+                    }
+                    this.bands.sideways.wheel_from(event, &this.hscroll);
+                    cx.notify();
+                }));
+            let scroller = if lock_axis {
+                axis_locked(scroller)
+            } else {
                 scroller
-                    .overflow_x_scroll()
-                    .track_scroll(&self.hscroll)
-                    .on_scroll_wheel(stretching(
-                        |this| (&mut this.bands.sideways, this.hscroll.clone()),
-                        cx,
-                    )),
-            )
-            .child(
+            };
+            scroller.child(
                 band.h_full()
                     .w(width)
                     .min_w(relative(1.))
@@ -513,6 +552,7 @@ impl FinderDemo {
                 scroll_sideways(
                     div().id("ng.finder.hscroll").size_full(),
                     div().flex().flex_col().child(rows),
+                    true,
                     cx,
                 )
                 .into_any_element()
@@ -607,6 +647,7 @@ impl FinderDemo {
                         .right_0()
                         .h(px(HEADER_H)),
                     div().child(headers),
+                    false,
                     cx,
                 )
             }))
@@ -693,6 +734,10 @@ impl FinderDemo {
         self.pane_h = f32::from(self.viewport.height) - RESIZE_EDGE;
         self.fit_name_column();
         self.sync_stats(cx);
+        crate::drive_sync::watch_path(std::path::Path::new(self.here()));
+        if crate::drive_sync::is_active() {
+            window.request_animation_frame();
+        }
         self.shown_hero.set(None);
         self.spring_tick(window, cx);
         if self.bands.tick() {
@@ -728,6 +773,10 @@ impl FinderDemo {
         self.pump(window, cx);
         self.sync_quick_look(window, cx);
         self.sync_preview_window(window, cx);
+        crate::drive_sync::watch_path(std::path::Path::new(self.here()));
+        if crate::drive_sync::is_active() {
+            window.request_animation_frame();
+        }
 
         // The pane sits under the window's toolbar like the left one; the
         // sidebar and bottom bars belong to the window, not to it.
@@ -752,8 +801,20 @@ impl FinderDemo {
             .as_deref()
             .map(|name| self.save_sheet(name, cx));
         let strip_top = self.pane_top.get();
-        let strip = self.tab_strip(self.pane_room.get(), cx);
+        let right_active = self.is_active_pane(window, cx);
+        let strip = self.tab_strip(self.pane_room.get(), right_active, cx);
         let tab_drop = self.tab_drop_zone(f32::from(metrics.top), cx);
+        let right_drop_ring = self.pane_drop_hover.then(|| {
+            div()
+                .absolute()
+                .top(metrics.top)
+                .bottom_0()
+                .left_0()
+                .right_0()
+                .border_2()
+                .border_color(tokens::system_color(tokens::SystemColor::ControlAccent).opacity(0.65))
+                .rounded(px(8.))
+        });
         div()
             .size_full()
             .relative()
@@ -782,22 +843,16 @@ impl FinderDemo {
                     ))
                     .on_drag_move(cx.listener(Self::hand_off_drag::<RowDrag>))
                     .on_drag_move(cx.listener(Self::hand_off_drag::<TileDrag>))
+                    .on_drop(cx.listener(Self::drag_dropped::<RowDrag>))
+                    .on_drop(cx.listener(Self::drag_dropped::<TileDrag>))
                     .on_drop(cx.listener(Self::files_dropped))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| {
                             native_gpui::focus_gpui(window);
-                            window.focus(&this.focus, cx);
                             // The window's own handler would take the focus back.
                             cx.stop_propagation();
-                            if let Some(host) = this.above.as_ref().and_then(WeakEntity::upgrade) {
-                                host.update(cx, |host, cx| {
-                                    if !host.peer_active {
-                                        host.peer_active = true;
-                                        cx.notify();
-                                    }
-                                });
-                            }
+                            this.activate_pane(window, cx);
                         }),
                     )
                     .size_full()
@@ -820,6 +875,7 @@ impl FinderDemo {
                                     ),
                             ),
                     )
+                    .children(right_drop_ring)
                     .children(save_sheet),
             )
             .child(div().absolute().top(strip_top).left_0().child(strip))

@@ -10,6 +10,7 @@ mod data;
 mod dock;
 mod dragdrop;
 mod drive;
+mod drive_sync;
 mod elastic;
 mod file_viewer;
 mod shared_selection;
@@ -104,6 +105,7 @@ fn main() {
         }
     });
     application.run(|cx: &mut App| {
+        drive_sync::init();
         tokens::init(cx);
         install_menus(cx);
         menus::install(cx);

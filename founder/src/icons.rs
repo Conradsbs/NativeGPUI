@@ -267,14 +267,16 @@ pub(crate) fn start_wanted(demo: &Entity<FinderDemo>, cx: &mut App) {
 fn start(demo: WeakEntity<FinderDemo>, cx: &mut App) {
     if let Some(finder) = demo.upgrade() {
         let finder = finder.read(cx);
-        let list = finder.view == LIST_VIEW;
-        let size = if list {
-            finder.list_look.icon
-        } else {
-            finder.art_size()
-        };
-        let lines = finder.lines(list);
-        STATE.with_borrow_mut(|state| state.ahead.follow(finder.here(), &lines, size));
+        if !finder.split_shown() || finder.list_focused {
+            let list = finder.view == LIST_VIEW;
+            let size = if list {
+                finder.list_look.icon
+            } else {
+                finder.art_size()
+            };
+            let lines = finder.lines(list);
+            STATE.with_borrow_mut(|state| state.ahead.follow(finder.here(), &lines, size));
+        }
     }
     while let Some(job) = STATE.with_borrow_mut(State::lane) {
         let demo = demo.clone();

@@ -42,7 +42,7 @@ use crate::materials::RawMaterial;
 use crate::tokens::{self, SystemColor};
 
 use self::cell::{SidebarCell, row_view, tint_rows};
-pub use self::cell::{system_symbol, system_template};
+pub use self::cell::{emoji_preview, svg_image, system_symbol, system_template};
 use self::diff::{SavedState, apply_diff, expand_groups, plan_diff, reveal};
 use self::dragdrop::{
     ROW_PASTEBOARD_TYPE, accept_row_drop, row_pasteboard_item, validate_row_drop,
@@ -64,6 +64,17 @@ pub enum SidebarIcon {
     Dots,
     /// A template symbol in this colour wherever AppKit tints the row.
     TintedSymbol(SharedString, SystemColor),
+    /// A symbol (or CoreTypes fallback resource) tinted in this colour.
+    TintedSymbolOrResource(SharedString, SharedString, SystemColor),
+    /// Inline SVG markup (or an absolute `.svg` file path). Monochrome SVGs act as templates;
+    /// multi-colour SVGs render in full colour.
+    Svg(SharedString),
+    /// An SVG rendered as a template tinted with this colour wherever AppKit tints the row.
+    TintedSvg(SharedString, SystemColor),
+    /// An emoji drawn at the row's icon size (e.g. a customised folder's emoji).
+    Emoji(SharedString),
+    /// The file's own icon from `NSWorkspace::iconForFile:` (e.g. a pasted folder `Icon\r`).
+    FileIcon(SharedString),
 }
 
 #[derive(Clone, Debug)]
@@ -72,6 +83,7 @@ pub struct SidebarItem {
     title: SharedString,
     icon: Option<SidebarIcon>,
     badge: Option<i64>,
+    progress: Option<f64>,
     eject: bool,
     drops: bool,
     muted: bool,
@@ -85,6 +97,7 @@ pub fn sidebar_item(id: impl Into<SharedString>, title: impl Into<SharedString>)
         title: title.into(),
         icon: None,
         badge: None,
+        progress: None,
         eject: false,
         drops: false,
         muted: false,
@@ -103,6 +116,18 @@ pub fn sidebar_group(id: impl Into<SharedString>, title: impl Into<SharedString>
 impl SidebarItem {
     pub fn symbol(self, name: impl Into<SharedString>) -> Self {
         self.icon(SidebarIcon::Symbol(name.into()))
+    }
+
+    pub fn tinted_symbol(self, name: impl Into<SharedString>, color: SystemColor) -> Self {
+        self.icon(SidebarIcon::TintedSymbol(name.into(), color))
+    }
+
+    pub fn svg(self, svg: impl Into<SharedString>) -> Self {
+        self.icon(SidebarIcon::Svg(svg.into()))
+    }
+
+    pub fn tinted_svg(self, svg: impl Into<SharedString>, color: SystemColor) -> Self {
+        self.icon(SidebarIcon::TintedSvg(svg.into(), color))
     }
 
     pub fn system_image(self, resource: impl Into<SharedString>) -> Self {
@@ -132,6 +157,13 @@ impl SidebarItem {
 
     pub fn badge(mut self, count: i64) -> Self {
         self.badge = Some(count);
+        self
+    }
+
+    /// Shows a circular upload/sync progress indicator on the trailing edge of the row:
+    /// `Some(f)` with `f < 0.0` spins an indeterminate arc; `Some(0.0..=1.0)` draws a pie fill.
+    pub fn progress(mut self, progress: Option<f64>) -> Self {
+        self.progress = progress;
         self
     }
 

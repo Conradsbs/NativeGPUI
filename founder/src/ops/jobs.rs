@@ -332,7 +332,9 @@ fn fraction(progress: Option<&Progress>) -> Option<f64> {
 
 impl FinderDemo {
     pub(crate) fn progress_shown(&self) -> bool {
-        self.conflict.is_some() || self.jobs.iter().any(JobRow::shown)
+        self.conflict.is_some()
+            || self.jobs.iter().any(JobRow::shown)
+            || crate::drive_sync::has_uploads()
     }
 
     pub(crate) fn submit_op(

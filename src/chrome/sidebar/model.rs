@@ -18,6 +18,7 @@ pub(super) struct Node {
     pub(super) title: SharedString,
     pub(super) icon: Option<SidebarIcon>,
     pub(super) badge: Option<i64>,
+    pub(super) progress: Option<f64>,
     pub(super) eject: bool,
     pub(super) drops: bool,
     pub(super) muted: bool,
@@ -26,12 +27,23 @@ pub(super) struct Node {
     pub(super) children: Vec<usize>,
 }
 
+fn progress_bucket(progress: Option<f64>) -> Option<i16> {
+    progress.map(|p| {
+        if p < 0.0 {
+            -1
+        } else {
+            (p.clamp(0.0, 1.0) * 100.0).round() as i16
+        }
+    })
+}
+
 impl Node {
     pub(super) fn content(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
         self.title.hash(&mut hasher);
         self.icon.hash(&mut hasher);
         self.badge.hash(&mut hasher);
+        progress_bucket(self.progress).hash(&mut hasher);
         self.eject.hash(&mut hasher);
         self.drops.hash(&mut hasher);
         self.muted.hash(&mut hasher);
@@ -66,6 +78,7 @@ impl Model {
                 title: item.title.clone(),
                 icon: item.icon.clone(),
                 badge: item.badge,
+                progress: item.progress,
                 eject: item.eject,
                 drops: item.drops,
                 muted: item.muted,

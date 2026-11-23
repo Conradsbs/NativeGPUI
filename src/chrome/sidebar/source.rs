@@ -43,9 +43,13 @@ pub(super) fn selectable(shared: &Shared, item: &AnyObject) -> bool {
 
 pub(super) fn tint(shared: &Shared, item: &AnyObject) -> Option<Retained<NSTintConfiguration>> {
     match shared.model.borrow().node(Shared::key_of_item(item))?.icon {
-        Some(SidebarIcon::TintedSymbol(_, color)) => Some(
-            NSTintConfiguration::tintConfigurationWithFixedColor(&color.ns_color()),
-        ),
+        Some(
+            SidebarIcon::TintedSymbol(_, color)
+            | SidebarIcon::TintedSymbolOrResource(_, _, color)
+            | SidebarIcon::TintedSvg(_, color),
+        ) => Some(NSTintConfiguration::tintConfigurationWithFixedColor(
+            &color.ns_color(),
+        )),
         _ => None,
     }
 }

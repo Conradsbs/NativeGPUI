@@ -127,6 +127,7 @@ static CUSTOMIZATION: LazyLock<ToolbarCustomization> = LazyLock::new(|| {
         defaults,
         initial,
         finish: finish_item,
+        liquid: true,
     }
 });
 
@@ -386,6 +387,7 @@ impl FinderDemo {
             ToolbarItem::menu(ACTION_ID, "ellipsis", "Action", rows.entries)
                 .tool_tip("Perform tasks with the selected items")
                 .enabled(!airdrop)
+                .shows_indicator(false)
                 .entries_on_open(move |window, cx| {
                     let menu = actions(window, cx);
                     *built.borrow_mut() = menu.acts;

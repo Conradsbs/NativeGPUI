@@ -7,12 +7,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, AnyView, App, ClickEvent, Context, Div, Entity, Font, FontWeight, Hsla,
-    MouseButton, MouseDownEvent, Pixels, Point, SharedString, Stateful, StyleRefinement,
-    UniformListScrollHandle, WeakEntity, Window, div, prelude::*, px, uniform_list,
+    AnyElement, AnyView, App, ClickEvent, Context, Div, Entity, Font, FontFeatures, FontStyle,
+    FontWeight, Hsla, MouseButton, MouseDownEvent, Pixels, Point, SharedString, Stateful,
+    StyleRefinement, UniformListScrollHandle, WeakEntity, Window, div, prelude::*, px, rgb,
+    uniform_list,
 };
 use native_gpui::native_tooltip;
-use native_gpui::tokens::{self, SystemColor};
+use native_gpui::tokens::{self, Appearance, SystemColor};
 
 use crate::app::FinderDemo;
 use crate::art::{Anchor, Art, art_at, list_art, marked, small_glyph};
@@ -46,9 +47,17 @@ const LIST_END_GAP: f32 = 10.;
 const BAND_INSET: f32 = 8.;
 const LABEL_GAP: f32 = 6.;
 const TAG_DOTS_GAP: f32 = 6.;
-const CELL_PAD: f32 = 7.;
-const CELL_TRAIL: f32 = 6.;
+const CELL_PAD: f32 = 4.;
+const CELL_TRAIL: f32 = 4.;
 const CLOUD_ART: f32 = 13.;
+const TAG_PAD_X: f32 = 5.;
+const TAG_PAD_Y: f32 = 1.;
+const TAG_RADIUS: f32 = 4.5;
+const EXT_GAP: f32 = 5.;
+const EXT_PAD_X: f32 = 4.5;
+const EXT_PAD_Y: f32 = 0.5;
+const EXT_RADIUS: f32 = 4.;
+const DAY_SECS: f64 = 86_400.;
 
 const PILL_INSET: f32 = 10.;
 const PILL_PAD_X: f32 = 8.;
@@ -59,6 +68,45 @@ const WIDTHS_HELD: usize = 4096;
 
 thread_local! {
     static DATES: Font = tokens::system_font_tabular(FontWeight::NORMAL);
+    static TAG_FONTS: RefCell<Option<(Font, Font)>> = const { RefCell::new(None) };
+}
+
+fn tag_fonts(cx: &App) -> (Font, Font) {
+    TAG_FONTS.with_borrow_mut(|cached| {
+        if let Some(pair) = cached {
+            return pair.clone();
+        }
+        let text = cx.text_system();
+        let make = |name: &'static str| Font {
+            family: name.into(),
+            features: FontFeatures::default(),
+            fallbacks: None,
+            weight: FontWeight::SEMIBOLD,
+            style: FontStyle::Normal,
+        };
+        let fallback = text.resolve_font(&make("NG-No-Such-Tag-Font-9x7"));
+        let family = ["SF Compact Rounded", "SF Pro Rounded", "SF Pro Text"]
+            .into_iter()
+            .find(|&name| text.resolve_font(&make(name)) != fallback)
+            .unwrap_or_else(tokens::system_font_family);
+        let pair = (make_tag_font(family, true), make_tag_font(family, false));
+        *cached = Some(pair.clone());
+        pair
+    })
+}
+
+fn make_tag_font(family: &'static str, tabular: bool) -> Font {
+    Font {
+        family: family.into(),
+        features: if tabular {
+            FontFeatures(Arc::new(vec![("tnum".to_string(), 1)]))
+        } else {
+            FontFeatures::default()
+        },
+        fallbacks: None,
+        weight: FontWeight::SEMIBOLD,
+        style: FontStyle::Normal,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -78,7 +126,7 @@ impl ListLook {
             text: number("textSize").unwrap_or(finder.text_size),
             icon: number("iconSize").unwrap_or(finder.icon_size),
             relative: on("useRelativeDates").unwrap_or(finder.relative_dates),
-            sizes: on("calculateAllSizes").unwrap_or(finder.calculate_all_sizes),
+            sizes: on("calculateAllSizes").unwrap_or(true),
         }
         .clamped()
     }
@@ -135,7 +183,10 @@ struct Look {
     selection_dim: Hsla,
     selection_join: Hsla,
     focused: bool,
+    dark: bool,
     dates: Font,
+    tag_font: Font,
+    tag_font_prop: Font,
     searching: bool,
     columns: Vec<ColumnSpec>,
     bleed: bool,
@@ -154,6 +205,8 @@ struct Marks {
     anchor_held: bool,
     dropping: Option<SharedString>,
     springing: Option<SharedString>,
+    hovered_drive: Option<SharedString>,
+    drive_feedback: Option<(SharedString, crate::chrome::drive_banner::DriveFeedback)>,
     faces: Rc<RefCell<Faces>>,
     this: WeakEntity<FinderDemo>,
 }
@@ -177,6 +230,9 @@ struct Drawn {
     anchor: Option<Anchor>,
     open: bool,
     clipped: bool,
+    in_drive: bool,
+    hovered_drive: bool,
+    drive_feedback: Option<crate::chrome::drive_banner::DriveFeedback>,
     this: WeakEntity<FinderDemo>,
 }
 
@@ -201,14 +257,25 @@ impl PartialEq for Drawn {
             && Arc::ptr_eq(&self.line.row, &other.line.row)
             && self.line.depth == other.line.depth
             && self.at == other.at
-            && (self.run, self.selected, self.ring, self.open, self.clipped)
-                == (
-                    other.run,
-                    other.selected,
-                    other.ring,
-                    other.open,
-                    other.clipped,
-                )
+            && (
+                self.run,
+                self.selected,
+                self.ring,
+                self.open,
+                self.clipped,
+                self.in_drive,
+                self.hovered_drive,
+                self.drive_feedback,
+            ) == (
+                other.run,
+                other.selected,
+                other.ring,
+                other.open,
+                other.clipped,
+                other.in_drive,
+                other.hovered_drive,
+                other.drive_feedback,
+            )
             && self.anchor.is_some() == other.anchor.is_some()
             && self.dropping == other.dropping
             && self.tags == other.tags
@@ -375,6 +442,7 @@ impl FinderDemo {
         let lines = self.lines(true);
         let icon = self.list_icon_now();
         let faces = self.faces.clone();
+        let (tag_font, tag_font_prop) = tag_fonts(cx);
         let look = faces.borrow_mut().frame(Look {
             icon,
             text: self.list_look.text,
@@ -399,7 +467,10 @@ impl FinderDemo {
                 tokens::system_color(SystemColor::Shadow).opacity(SELECTION_JOIN_SHADE)
             },
             focused: palette.focused,
+            dark: tokens::current_appearance() == Appearance::Dark,
             dates: DATES.with(Font::clone),
+            tag_font,
+            tag_font_prop,
             searching: self.flat_results(),
             columns: self.shown_columns(),
             bleed: self.list_bleeds(),
@@ -417,6 +488,11 @@ impl FinderDemo {
             anchor_held: self.tag_editor.is_some() || self.customizer.is_some(),
             dropping: self.drop_row().cloned(),
             springing: self.spring_flash().cloned(),
+            hovered_drive: self.hovered_drive_row.clone(),
+            drive_feedback: self
+                .drive_feedback
+                .as_ref()
+                .map(|(k, kind, _)| (k.clone(), *kind)),
             faces,
             this: cx.entity().downgrade(),
         };
@@ -627,7 +703,23 @@ fn twist(drawn: &Drawn) -> Stateful<Div> {
 
 fn name_cell(drawn: &Drawn, rename: Option<AnyElement>) -> Div {
     let (line, look) = (&drawn.line, &drawn.look);
+    let is_renaming = rename.is_some();
     let label = div().ml(px(label_gap(look.icon)));
+    let (stem, ext) = if !is_renaming {
+        split_name_ext(&line.row)
+    } else {
+        (line.row.display.clone(), None)
+    };
+    let ext_pill = ext.map(|ext| {
+        let colors = ext_pair(&ext, line.row.face, look.dark);
+        ext_badge(
+            ext.to_ascii_uppercase().into(),
+            colors,
+            look,
+            drawn.lit(),
+            line.row.hidden,
+        )
+    });
     div()
         .w(px(look.name_w))
         .flex_none()
@@ -646,10 +738,11 @@ fn name_cell(drawn: &Drawn, rename: Option<AnyElement>) -> Div {
             Some(field) => label.flex_1().child(field).into_any_element(),
             None => {
                 let label = label
+                    .min_w_0()
                     .overflow_hidden()
                     .text_ellipsis_middle()
                     .when_some(drawn.dim(), |label, dim| label.text_color(dim))
-                    .child(line.row.display.clone());
+                    .child(stem);
                 if drawn.clipped {
                     native_tooltip("ng.finder.name.tip", line.row.display.clone(), label)
                         .into_any_element()
@@ -658,17 +751,48 @@ fn name_cell(drawn: &Drawn, rename: Option<AnyElement>) -> Div {
                 }
             }
         })
+        .children(ext_pill)
         .children(tag_dots(&drawn.tags).map(|dots| div().ml(px(TAG_DOTS_GAP)).child(dots)))
-        .when(line.row.dataless, |name| {
-            name.child(div().flex_1()).children(
-                small_glyph(
-                    "icloud",
-                    CLOUD_ART,
-                    FontWeight::NORMAL,
-                    SystemColor::SecondaryLabel,
+        .map(|name| {
+            if let Some(upload) = crate::drive_sync::file_state_for(&line.key) {
+                name.child(div().flex_1()).child(
+                    div()
+                        .pr(px(CELL_TRAIL))
+                        .child(crate::chrome::drive_banner::inline_upload_badge(
+                            &upload,
+                            drawn.lit(),
+                            true,
+                        )),
                 )
-                .map(|cloud| div().pr(px(CELL_TRAIL)).child(cloud)),
-            )
+            } else if drawn.in_drive && !is_renaming {
+                name.child(div().flex_1()).child(
+                    div()
+                        .pl(px(6.))
+                        .pr(px(CELL_TRAIL))
+                        .child(crate::chrome::drive_banner::drive_quick_actions(
+                            drawn.at,
+                            line.key.clone(),
+                            line.row.opens.is_some(),
+                            line.row.dataless,
+                            drawn.lit(),
+                            drawn.hovered_drive || drawn.selected,
+                            drawn.drive_feedback,
+                            drawn.this.clone(),
+                        )),
+                )
+            } else if line.row.dataless {
+                name.child(div().flex_1()).children(
+                    small_glyph(
+                        "icloud",
+                        CLOUD_ART,
+                        FontWeight::NORMAL,
+                        SystemColor::SecondaryLabel,
+                    )
+                    .map(|cloud| div().pr(px(CELL_TRAIL)).child(cloud)),
+                )
+            } else {
+                name
+            }
         })
 }
 
@@ -688,30 +812,594 @@ pub(crate) fn detail_text(row: &Row, column: Column) -> SharedString {
     }
 }
 
-fn detail_cell(spec: &ColumnSpec, line: &Line, look: &Look, detail: Hsla) -> Div {
-    let cell = div().w(px(spec.width)).flex_none().text_color(detail);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SizeTier {
+    Huge,
+    Large,
+    Medium,
+    Small,
+    Tiny,
+    Micro,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DateTier {
+    Today,
+    Yesterday,
+    Week,
+    Month,
+    Year,
+    Older,
+}
+
+fn size_tier(bytes: u64) -> SizeTier {
+    if bytes >= 1_000_000_000 {
+        SizeTier::Huge
+    } else if bytes >= 100_000_000 {
+        SizeTier::Large
+    } else if bytes >= 10_000_000 {
+        SizeTier::Medium
+    } else if bytes >= 1_000_000 {
+        SizeTier::Small
+    } else if bytes >= 100_000 {
+        SizeTier::Tiny
+    } else {
+        SizeTier::Micro
+    }
+}
+
+/// Buckets by calendar day from today's midnight so every "Today" or "Yesterday"
+/// row shares one consistent color.
+fn date_tier(at: f64, today_start: f64) -> DateTier {
+    if at >= today_start {
+        DateTier::Today
+    } else if at >= today_start - DAY_SECS {
+        DateTier::Yesterday
+    } else if at >= today_start - 7. * DAY_SECS {
+        DateTier::Week
+    } else if at >= today_start - 30. * DAY_SECS {
+        DateTier::Month
+    } else if at >= today_start - 365. * DAY_SECS {
+        DateTier::Year
+    } else {
+        DateTier::Older
+    }
+}
+
+fn hex_pair(ink: u32, wash: u32, alpha: f32) -> (Hsla, Hsla) {
+    (Hsla::from(rgb(ink)), Hsla::from(rgb(wash)).opacity(alpha))
+}
+
+fn size_pair(bytes: u64, dark: bool) -> (Hsla, Hsla) {
+    match (size_tier(bytes), dark) {
+        (SizeTier::Huge, true) => hex_pair(0xFF7B89, 0xFF4D61, 0.16),
+        (SizeTier::Huge, false) => hex_pair(0xD62839, 0xEF4444, 0.11),
+        (SizeTier::Large, true) => hex_pair(0xFFA654, 0xFF8A2B, 0.15),
+        (SizeTier::Large, false) => hex_pair(0xC85609, 0xF97316, 0.11),
+        (SizeTier::Medium, true) => hex_pair(0xFCD34D, 0xF5C438, 0.15),
+        (SizeTier::Medium, false) => hex_pair(0x9A6B00, 0xEAB308, 0.14),
+        (SizeTier::Small, true) => hex_pair(0x6BB8FF, 0x3B9EFF, 0.15),
+        (SizeTier::Small, false) => hex_pair(0x1565C0, 0x3B82F6, 0.11),
+        (SizeTier::Tiny, true) => hex_pair(0x52E0D8, 0x2CC8C0, 0.14),
+        (SizeTier::Tiny, false) => hex_pair(0x0D7A74, 0x14B8A6, 0.11),
+        (SizeTier::Micro, true) => hex_pair(0x9CA3AF, 0x9CA3AF, 0.12),
+        (SizeTier::Micro, false) => hex_pair(0x525A66, 0x64748B, 0.10),
+    }
+}
+
+fn date_pair(at: f64, today_start: f64, dark: bool) -> (Hsla, Hsla) {
+    match (date_tier(at, today_start), dark) {
+        (DateTier::Today, true) => hex_pair(0x4ADE80, 0x22C55E, 0.16),
+        (DateTier::Today, false) => hex_pair(0x15803D, 0x22C55E, 0.12),
+        (DateTier::Yesterday, true) => hex_pair(0x34D399, 0x10B981, 0.14),
+        (DateTier::Yesterday, false) => hex_pair(0x0F766E, 0x14B8A6, 0.11),
+        (DateTier::Week, true) => hex_pair(0x63CAFF, 0x38BDF8, 0.14),
+        (DateTier::Week, false) => hex_pair(0x0369A1, 0x0EA5E9, 0.11),
+        (DateTier::Month, true) => hex_pair(0xB89EFF, 0x9B7BFF, 0.14),
+        (DateTier::Month, false) => hex_pair(0x6D28D9, 0x8B5CF6, 0.11),
+        (DateTier::Year, true) => hex_pair(0xE89EC9, 0xD872B3, 0.13),
+        (DateTier::Year, false) => hex_pair(0x9D3677, 0xEC4899, 0.10),
+        (DateTier::Older, true) => hex_pair(0x8E96A4, 0x8E96A4, 0.12),
+        (DateTier::Older, false) => hex_pair(0x57606E, 0x64748B, 0.10),
+    }
+}
+
+fn tag_font_size(text: f32) -> f32 {
+    (text - 1.5).max(10.)
+}
+
+fn ext_font_size(text: f32) -> f32 {
+    (text - 2.5).max(9.5)
+}
+
+fn file_extension(name: &str) -> Option<&str> {
+    let dot = name.rfind('.')?;
+    if dot == 0 {
+        return None;
+    }
+    let ext = &name[dot + 1..];
+    if ext.is_empty() || ext.len() > 10 {
+        return None;
+    }
+    if !ext
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'#')
+    {
+        return None;
+    }
+    // Skip purely numeric suffixes like "v1.2" or "build.42".
+    if ext.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(ext)
+}
+
+fn split_name_ext(row: &Row) -> (SharedString, Option<String>) {
+    if row.opens.is_some()
+        || row.is_folder()
+        || matches!(row.face, crate::data::Face::Volume | crate::data::Face::Program)
+    {
+        return (row.display.clone(), None);
+    }
+    let Some(ext) = file_extension(&row.name) else {
+        return (row.display.clone(), None);
+    };
+    if row.package && ext.eq_ignore_ascii_case("app") {
+        return (row.display.clone(), None);
+    }
+    let display = row.display.as_ref();
+    let suffix_len = ext.len() + 1;
+    let stem = if display.len() > suffix_len
+        && display.as_bytes()[display.len() - suffix_len] == b'.'
+        && display[display.len() - ext.len()..].eq_ignore_ascii_case(ext)
+    {
+        SharedString::from(display[..display.len() - suffix_len].to_owned())
+    } else {
+        row.display.clone()
+    };
+    (stem, Some(ext.to_ascii_lowercase()))
+}
+
+fn ext_badge_w(ext_len: usize, text: f32) -> f32 {
+    let size = ext_font_size(text);
+    EXT_GAP + 2. * EXT_PAD_X + ext_len as f32 * size * 0.66
+}
+
+fn ext_pair(ext: &str, face: crate::data::Face, dark: bool) -> (Hsla, Hsla) {
+    use crate::data::Face;
+    match ext {
+        // Video — crisp crimson, coral & ruby reds
+        "mp4" | "m4v" => {
+            if dark {
+                hex_pair(0xFF6B7A, 0xFF3B52, 0.18)
+            } else {
+                hex_pair(0xD61F3C, 0xEF4444, 0.12)
+            }
+        }
+        "mov" | "qt" => {
+            if dark {
+                hex_pair(0xFF8370, 0xFF5742, 0.17)
+            } else {
+                hex_pair(0xC8321F, 0xEF4444, 0.12)
+            }
+        }
+        "mkv" | "avi" | "webm" | "wmv" | "flv" | "mpg" | "mpeg" | "3gp" | "ogv" | "m2ts"
+        | "prores" | "braw" | "r3d" => {
+            if dark {
+                hex_pair(0xFB7185, 0xF43F5E, 0.17)
+            } else {
+                hex_pair(0xBE123C, 0xE11D48, 0.11)
+            }
+        }
+        // Audio — distinct fresh greens (emerald, mint/seafoam, teal-green)
+        "mp3" | "m4a" | "aac" | "ogg" | "opus" | "wma" => {
+            if dark {
+                hex_pair(0x4ADE80, 0x22C55E, 0.17)
+            } else {
+                hex_pair(0x15803D, 0x22C55E, 0.12)
+            }
+        }
+        "wav" | "aiff" | "aif" | "pcm" => {
+            if dark {
+                hex_pair(0x34D399, 0x10B981, 0.17)
+            } else {
+                hex_pair(0x047857, 0x10B981, 0.12)
+            }
+        }
+        "flac" | "alac" | "ape" | "dsf" | "mid" | "midi" => {
+            if dark {
+                hex_pair(0x6EE7B7, 0x059669, 0.16)
+            } else {
+                hex_pair(0x0F766E, 0x14B8A6, 0.12)
+            }
+        }
+        // Images & graphics — sky, cyan, aqua & creative violet
+        "png" | "webp" | "avif" => {
+            if dark {
+                hex_pair(0x60A5FA, 0x3B82F6, 0.17)
+            } else {
+                hex_pair(0x1D4ED8, 0x3B82F6, 0.11)
+            }
+        }
+        "jpg" | "jpeg" | "heic" | "heif" | "bmp" | "tif" | "tiff" => {
+            if dark {
+                hex_pair(0x38BDF8, 0x0EA5E9, 0.16)
+            } else {
+                hex_pair(0x0369A1, 0x0EA5E9, 0.11)
+            }
+        }
+        "gif" | "apng" | "ico" | "icns" => {
+            if dark {
+                hex_pair(0x2DD4BF, 0x14B8A6, 0.16)
+            } else {
+                hex_pair(0x0F766E, 0x14B8A6, 0.11)
+            }
+        }
+        "svg" | "eps" | "ai" | "fig" | "sketch" | "psd" | "xcf" | "raw" | "dng" | "cr2"
+        | "cr3" | "nef" | "arw" => {
+            if dark {
+                hex_pair(0xC084FC, 0xA855F7, 0.17)
+            } else {
+                hex_pair(0x7E22CE, 0x9333EA, 0.11)
+            }
+        }
+        // Documents & office
+        "pdf" => {
+            if dark {
+                hex_pair(0xF87171, 0xEF4444, 0.17)
+            } else {
+                hex_pair(0xB91C1C, 0xEF4444, 0.12)
+            }
+        }
+        "doc" | "docx" | "pages" | "odt" | "rtf" | "rtfd" | "gdoc" => {
+            if dark {
+                hex_pair(0x7AA7FF, 0x4F83FF, 0.17)
+            } else {
+                hex_pair(0x1E40AF, 0x3B82F6, 0.11)
+            }
+        }
+        "xls" | "xlsx" | "numbers" | "csv" | "tsv" | "ods" | "gsheet" => {
+            if dark {
+                hex_pair(0x86EFAC, 0x16A34A, 0.16)
+            } else {
+                hex_pair(0x166534, 0x22C55E, 0.12)
+            }
+        }
+        "ppt" | "pptx" | "key" | "odp" | "gslides" => {
+            if dark {
+                hex_pair(0xFB923C, 0xF97316, 0.17)
+            } else {
+                hex_pair(0xC2410C, 0xF97316, 0.12)
+            }
+        }
+        "txt" | "md" | "markdown" | "rst" | "log" | "tex" | "org" => {
+            if dark {
+                hex_pair(0xA5B4FC, 0x818CF8, 0.15)
+            } else {
+                hex_pair(0x4338CA, 0x6366F1, 0.10)
+            }
+        }
+        // Archives & disk images — warm amber & gold
+        "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "7z" | "rar" | "zst" | "lz4" => {
+            if dark {
+                hex_pair(0xFBBF24, 0xF59E0B, 0.16)
+            } else {
+                hex_pair(0xB45309, 0xF59E0B, 0.13)
+            }
+        }
+        "dmg" | "iso" | "img" | "pkg" | "mpkg" | "ipa" | "apk" => {
+            if dark {
+                hex_pair(0xF59E0B, 0xD97706, 0.16)
+            } else {
+                hex_pair(0x92400E, 0xD97706, 0.12)
+            }
+        }
+        // Code & config — language-tuned hues
+        "rs" => {
+            if dark {
+                hex_pair(0xFF9666, 0xEA580C, 0.17)
+            } else {
+                hex_pair(0xC2410C, 0xEA580C, 0.12)
+            }
+        }
+        "ts" | "tsx" => {
+            if dark {
+                hex_pair(0x60A5FA, 0x2563EB, 0.17)
+            } else {
+                hex_pair(0x1D4ED8, 0x2563EB, 0.11)
+            }
+        }
+        "js" | "jsx" | "mjs" | "cjs" => {
+            if dark {
+                hex_pair(0xFDE047, 0xEAB308, 0.16)
+            } else {
+                hex_pair(0xA16207, 0xEAB308, 0.14)
+            }
+        }
+        "py" | "pyi" | "ipynb" => {
+            if dark {
+                hex_pair(0x67E8F9, 0x06B6D4, 0.16)
+            } else {
+                hex_pair(0x0E7490, 0x06B6D4, 0.11)
+            }
+        }
+        "swift" | "m" | "mm" | "xcodeproj" | "xcworkspace" => {
+            if dark {
+                hex_pair(0xFF8A65, 0xF97316, 0.17)
+            } else {
+                hex_pair(0xC2410C, 0xF97316, 0.12)
+            }
+        }
+        "html" | "htm" | "xml" | "plist" | "xhtml" => {
+            if dark {
+                hex_pair(0xFB923C, 0xEA580C, 0.16)
+            } else {
+                hex_pair(0xC2410C, 0xEA580C, 0.11)
+            }
+        }
+        "css" | "scss" | "sass" | "less" => {
+            if dark {
+                hex_pair(0x818CF8, 0x6366F1, 0.17)
+            } else {
+                hex_pair(0x4338CA, 0x6366F1, 0.11)
+            }
+        }
+        "json" | "jsonc" | "yaml" | "yml" | "toml" | "ini" | "conf" | "cfg" | "lock" => {
+            if dark {
+                hex_pair(0xC4B5FD, 0x8B5CF6, 0.16)
+            } else {
+                hex_pair(0x6D28D9, 0x8B5CF6, 0.11)
+            }
+        }
+        "sh" | "zsh" | "bash" | "fish" | "command" | "bat" | "ps1" => {
+            if dark {
+                hex_pair(0xA3E635, 0x84CC16, 0.16)
+            } else {
+                hex_pair(0x4D7C0F, 0x84CC16, 0.13)
+            }
+        }
+        "rb" | "php" | "graphql" | "gql" | "ttf" | "otf" | "woff" | "woff2" => {
+            if dark {
+                hex_pair(0xF472B6, 0xEC4899, 0.16)
+            } else {
+                hex_pair(0xBE185D, 0xEC4899, 0.11)
+            }
+        }
+        "blend" | "obj" | "fbx" | "glb" | "gltf" | "usdz" | "stl" | "c4d" => {
+            if dark {
+                hex_pair(0xD8B4FE, 0xA855F7, 0.16)
+            } else {
+                hex_pair(0x7E22CE, 0xA855F7, 0.11)
+            }
+        }
+        "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "go" | "java" | "kt" | "kts" | "cs" | "lua"
+        | "zig" | "sql" | "proto" | "wasm" => {
+            if dark {
+                hex_pair(0x7DD3FC, 0x0284C7, 0.16)
+            } else {
+                hex_pair(0x0369A1, 0x0284C7, 0.11)
+            }
+        }
+        // Fallback: respect semantic Face first, then deterministic palette per extension
+        _ => match face {
+            Face::Movie => {
+                if dark {
+                    hex_pair(0xFF6B7A, 0xFF3B52, 0.17)
+                } else {
+                    hex_pair(0xD61F3C, 0xEF4444, 0.12)
+                }
+            }
+            Face::Audio => {
+                if dark {
+                    hex_pair(0x4ADE80, 0x22C55E, 0.16)
+                } else {
+                    hex_pair(0x15803D, 0x22C55E, 0.12)
+                }
+            }
+            Face::Image => {
+                if dark {
+                    hex_pair(0x60A5FA, 0x3B82F6, 0.16)
+                } else {
+                    hex_pair(0x1D4ED8, 0x3B82F6, 0.11)
+                }
+            }
+            Face::Archive | Face::Disk => {
+                if dark {
+                    hex_pair(0xFBBF24, 0xF59E0B, 0.16)
+                } else {
+                    hex_pair(0xB45309, 0xF59E0B, 0.13)
+                }
+            }
+            Face::Pdf => {
+                if dark {
+                    hex_pair(0xF87171, 0xEF4444, 0.17)
+                } else {
+                    hex_pair(0xB91C1C, 0xEF4444, 0.12)
+                }
+            }
+            Face::Sheet => {
+                if dark {
+                    hex_pair(0x86EFAC, 0x16A34A, 0.16)
+                } else {
+                    hex_pair(0x166534, 0x22C55E, 0.12)
+                }
+            }
+            Face::Slides => {
+                if dark {
+                    hex_pair(0xFB923C, 0xF97316, 0.16)
+                } else {
+                    hex_pair(0xC2410C, 0xF97316, 0.12)
+                }
+            }
+            Face::Code => {
+                if dark {
+                    hex_pair(0x93C5FD, 0x3B82F6, 0.16)
+                } else {
+                    hex_pair(0x1D4ED8, 0x3B82F6, 0.11)
+                }
+            }
+            _ => {
+                let mut hash: u32 = 2166136261;
+                for b in ext.bytes() {
+                    hash ^= u32::from(b);
+                    hash = hash.wrapping_mul(16777619);
+                }
+                const DARK_FALLBACK: [(u32, u32); 8] = [
+                    (0x67E8F9, 0x06B6D4),
+                    (0xA5B4FC, 0x6366F1),
+                    (0xD8B4FE, 0xA855F7),
+                    (0xF472B6, 0xEC4899),
+                    (0xFDBA74, 0xF97316),
+                    (0xFDE047, 0xEAB308),
+                    (0x5EEAD4, 0x14B8A6),
+                    (0x93C5FD, 0x3B82F6),
+                ];
+                const LIGHT_FALLBACK: [(u32, u32); 8] = [
+                    (0x0E7490, 0x06B6D4),
+                    (0x4338CA, 0x6366F1),
+                    (0x7E22CE, 0xA855F7),
+                    (0xBE185D, 0xEC4899),
+                    (0xC2410C, 0xF97316),
+                    (0xA16207, 0xEAB308),
+                    (0x0F766E, 0x14B8A6),
+                    (0x1D4ED8, 0x3B82F6),
+                ];
+                let slot = (hash as usize) % DARK_FALLBACK.len();
+                if dark {
+                    let (ink, wash) = DARK_FALLBACK[slot];
+                    hex_pair(ink, wash, 0.15)
+                } else {
+                    let (ink, wash) = LIGHT_FALLBACK[slot];
+                    hex_pair(ink, wash, 0.11)
+                }
+            }
+        },
+    }
+}
+
+fn ext_badge(
+    text: SharedString,
+    colors: (Hsla, Hsla),
+    look: &Look,
+    lit: bool,
+    hidden: bool,
+) -> Div {
+    let (ink, fill) = if lit {
+        (look.selection_text, look.selection_text.opacity(0.18))
+    } else {
+        colors
+    };
+    let size = ext_font_size(look.text);
+    div()
+        .flex_none()
+        .ml(px(EXT_GAP))
+        .px(px(EXT_PAD_X))
+        .py(px(EXT_PAD_Y))
+        .rounded(px(EXT_RADIUS))
+        .bg(fill)
+        .font(look.tag_font_prop.clone())
+        .text_size(px(size))
+        .line_height(px((size + 2.).round()))
+        .text_color(ink)
+        .whitespace_nowrap()
+        .when(hidden, |pill| pill.opacity(0.55))
+        .child(text)
+}
+
+fn tag_badge(
+    text: SharedString,
+    colors: (Hsla, Hsla),
+    look: &Look,
+    lit: bool,
+    hidden: bool,
+    tabular: bool,
+) -> Div {
+    let (ink, fill) = if lit {
+        (look.selection_text, look.selection_text.opacity(0.18))
+    } else {
+        colors
+    };
+    let size = tag_font_size(look.text);
+    let font = if tabular {
+        look.tag_font.clone()
+    } else {
+        look.tag_font_prop.clone()
+    };
+    div()
+        .max_w_full()
+        .px(px(TAG_PAD_X))
+        .py(px(TAG_PAD_Y))
+        .rounded(px(TAG_RADIUS))
+        .bg(fill)
+        .font(font)
+        .text_size(px(size))
+        .line_height(px((size + 2.).round()))
+        .text_color(ink)
+        .whitespace_nowrap()
+        .overflow_hidden()
+        .text_ellipsis()
+        .when(hidden, |pill| pill.opacity(0.55))
+        .child(text)
+}
+
+fn detail_cell(spec: &ColumnSpec, drawn: &Drawn, detail: Hsla) -> Div {
+    let (line, look) = (&drawn.line, &drawn.look);
+    let cell = div()
+        .w(px(spec.width))
+        .h_full()
+        .flex_none()
+        .flex()
+        .items_center()
+        .text_color(detail);
     match spec.column {
         Column::Name => cell,
-        Column::Size => cell
-            .pr(px(CELL_TRAIL))
-            .flex()
-            .justify_end()
-            .font(look.dates.clone())
-            .child(line.row.size_shown(look.sizes)),
+        Column::Size => {
+            let shown = line.row.size_shown(look.sizes);
+            let cell = cell
+                .pl(px(CELL_PAD))
+                .pr(px(CELL_TRAIL))
+                .justify_end()
+                .whitespace_nowrap()
+                .overflow_hidden();
+            if shown.as_ref() == "--" {
+                cell.font(look.dates.clone()).child(shown)
+            } else {
+                let colors = size_pair(line.row.bytes, look.dark);
+                cell.child(tag_badge(
+                    shown,
+                    colors,
+                    look,
+                    drawn.lit(),
+                    line.row.hidden,
+                    true,
+                ))
+            }
+        }
         column => {
-            let cell = cell.pl(px(CELL_PAD)).whitespace_nowrap().overflow_hidden();
+            let cell = cell
+                .pl(px(CELL_PAD))
+                .pr(px(CELL_TRAIL))
+                .whitespace_nowrap()
+                .overflow_hidden();
             match column {
-                column if column.dated() => {
-                    let style = date_style(spec.width, look.text, look.relative);
-                    cell.when(style >= 2, |cell| cell.font(look.dates.clone()))
-                        .child(
-                            line.row
-                                .date(column)
-                                .map_or(SharedString::new_static("--"), |at| {
-                                    list_date(at, style, look.relative)
-                                }),
-                        )
-                }
+                column if column.dated() => match line.row.date(column) {
+                    Some(at) => {
+                        let tag_text = tag_font_size(look.text);
+                        let room = (spec.width - CELL_PAD - CELL_TRAIL - 2. * TAG_PAD_X).max(24.);
+                        let style = date_style(room, tag_text, look.relative);
+                        let text = list_date(at, style, look.relative);
+                        let colors = date_pair(at, look.day, look.dark);
+                        cell.child(tag_badge(
+                            text,
+                            colors,
+                            look,
+                            drawn.lit(),
+                            line.row.hidden,
+                            style >= 2,
+                        ))
+                    }
+                    None => cell.child(SharedString::new_static("--")),
+                },
                 Column::Kind => cell.text_ellipsis_middle().child(kind_text(
                     &line.row.kind,
                     spec.width - 20.,
@@ -790,7 +1478,7 @@ fn painted(drawn: &Drawn, rename: Option<AnyElement>) -> Div {
         .children(
             look.columns
                 .iter()
-                .map(|spec| detail_cell(spec, &drawn.line, look, detail)),
+                .map(|spec| detail_cell(spec, drawn, detail)),
         )
         .child(div().w(px(PANE_INSET)).flex_none())
 }
@@ -823,7 +1511,25 @@ fn row(
     } else {
         tag_dots_w(&tags) + TAG_DOTS_GAP
     };
-    let room = look.name_w - name_prefix(line, look.icon) - dots;
+    let ext_w = split_name_ext(&line.row)
+        .1
+        .map_or(0., |ext| ext_badge_w(ext.len(), look.text));
+    let in_drive = crate::drive_sync::drive_root_of(std::path::Path::new(line.key.as_ref())).is_some();
+    let drive_qa_w = if in_drive {
+        crate::chrome::drive_banner::drive_quick_actions_width(
+            line.row.opens.is_some(),
+            line.row.dataless,
+            &line.key,
+        )
+    } else {
+        0.
+    };
+    let hovered_drive = in_drive && marks.hovered_drive.as_ref() == Some(&line.key);
+    let drive_feedback = marks
+        .drive_feedback
+        .as_ref()
+        .and_then(|(key, kind)| (key == &line.key).then_some(*kind));
+    let room = look.name_w - name_prefix(line, look.icon) - dots - ext_w - drive_qa_w;
     let drawn = Drawn {
         line: line.clone(),
         at,
@@ -841,11 +1547,21 @@ fn row(
         anchor: cursor.then(|| marks.ql_icon.clone()),
         open: marks.expanded.contains(&line.key),
         clipped: name_text_w(line, look, window) > room,
+        in_drive,
+        hovered_drive,
+        drive_feedback,
         this: marks.this.clone(),
     };
     let renaming = marks.renaming.as_ref() == Some(&line.key);
-    // A popover's anchor and a rename field are AppKit views, placed only by a row that paints.
-    if renaming || (cursor && marks.anchor_held) {
+    let uploading = crate::drive_sync::file_state_for(&line.key).is_some();
+    // A popover's anchor, a rename field, live Google Drive upload rings, and active
+    // hovered/feedback quick-action rows bypass the row display-list cache.
+    if renaming
+        || uploading
+        || hovered_drive
+        || drive_feedback.is_some()
+        || (cursor && marks.anchor_held)
+    {
         let rename = renaming.then(|| {
             rename_field(
                 line,
@@ -875,6 +1591,33 @@ fn shell(drawn: &Drawn, pixels: Div, window: &Window) -> AnyElement {
         } else {
             look.label
         })
+        .when(drawn.in_drive, |row| {
+            let this = this.clone();
+            let key = line.key.clone();
+            row.on_hover(move |hovered, _, cx| {
+                let hovered = *hovered;
+                let key = key.clone();
+                this.update(cx, |demo, cx| {
+                    let changed = if hovered {
+                        if demo.hovered_drive_row.as_ref() != Some(&key) {
+                            demo.hovered_drive_row = Some(key);
+                            true
+                        } else {
+                            false
+                        }
+                    } else if demo.hovered_drive_row.as_ref() == Some(&key) {
+                        demo.hovered_drive_row = None;
+                        true
+                    } else {
+                        false
+                    };
+                    if changed {
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+        })
         .child(pixels)
         .children(
             (line.row.discloses && line.row.readable && !look.searching).then(|| twist(drawn)),
@@ -884,23 +1627,20 @@ fn shell(drawn: &Drawn, pixels: Div, window: &Window) -> AnyElement {
         .on_drag(
             RowDrag {
                 key: line.key.clone(),
+                from: this.clone(),
             },
             {
-                let (line, look) = (line.clone(), look.clone());
+                let (line, look, art) = (line.clone(), look.clone(), drawn.art.clone());
                 move |_, _, _, cx| {
                     cx.new(|_| RowGhost {
                         line: line.clone(),
-                        art: |row, size, scale, previews| {
-                            list_art(row, size, scale, previews).element(size)
-                        },
+                        art: Some(art.clone()),
                         left: indent(&line),
                         icon: look.icon,
                         gap: label_gap(look.icon),
                         width: look.name_w - name_prefix(&line, look.icon),
                         text: look.text,
                         row_h: look.row_h,
-                        scale: look.scale,
-                        previews: look.previews,
                         fill: look.selection,
                         ink: look.selection_text,
                     })
@@ -931,4 +1671,58 @@ fn group_title(title: SharedString, look: &Look) -> Div {
                 .font_weight(FontWeight::BOLD)
                 .child(title),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn size_tiers_map_large_files_to_red_and_small_to_muted() {
+        assert_eq!(size_tier(2_500_000_000), SizeTier::Huge);
+        assert_eq!(size_tier(1_000_000_000), SizeTier::Huge);
+        assert_eq!(size_tier(250_000_000), SizeTier::Large);
+        assert_eq!(size_tier(25_000_000), SizeTier::Medium);
+        assert_eq!(size_tier(2_500_000), SizeTier::Small);
+        assert_eq!(size_tier(250_000), SizeTier::Tiny);
+        assert_eq!(size_tier(12_000), SizeTier::Micro);
+    }
+
+    #[test]
+    fn date_tiers_distinguish_recent_from_older_items() {
+        let day = 800_000_000.;
+        assert_eq!(date_tier(day + 3_600., day), DateTier::Today);
+        assert_eq!(date_tier(day, day), DateTier::Today);
+        assert_eq!(date_tier(day - 1., day), DateTier::Yesterday);
+        assert_eq!(date_tier(day - DAY_SECS, day), DateTier::Yesterday);
+        assert_eq!(date_tier(day - 3. * DAY_SECS, day), DateTier::Week);
+        assert_eq!(date_tier(day - 14. * DAY_SECS, day), DateTier::Month);
+        assert_eq!(date_tier(day - 120. * DAY_SECS, day), DateTier::Year);
+        assert_eq!(date_tier(day - 400. * DAY_SECS, day), DateTier::Older);
+    }
+
+    #[test]
+    fn file_extension_extracts_valid_extensions_and_skips_dotfiles_and_numbers() {
+        assert_eq!(file_extension("clip.mp4"), Some("mp4"));
+        assert_eq!(file_extension("Track 01.WAV"), Some("WAV"));
+        assert_eq!(file_extension(".eslintrc.json"), Some("json"));
+        assert_eq!(file_extension("archive.7z"), Some("7z"));
+        assert_eq!(file_extension(".gitignore"), None);
+        assert_eq!(file_extension("README"), None);
+        assert_eq!(file_extension("build.42"), None);
+        assert_eq!(file_extension("file.has space"), None);
+    }
+
+    #[test]
+    fn extension_colors_give_red_for_mp4_and_distinct_greens_for_mp3_and_wav() {
+        use crate::data::Face;
+        let mp4 = ext_pair("mp4", Face::Movie, true).0;
+        let mp3 = ext_pair("mp3", Face::Audio, true).0;
+        let wav = ext_pair("wav", Face::Audio, true).0;
+        // mp4 should be red (hue near 0/1); mp3 and wav should be distinct greens.
+        assert!(mp4.h > 0.9 || mp4.h < 0.06, "mp4 hue {:?}", mp4.h);
+        assert!(mp3.h > 0.30 && mp3.h < 0.50, "mp3 hue {:?}", mp3.h);
+        assert!(wav.h > 0.30 && wav.h < 0.50, "wav hue {:?}", wav.h);
+        assert_ne!(mp3, wav);
+    }
 }

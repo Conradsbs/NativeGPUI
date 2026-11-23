@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
 
 use block2::RcBlock;
+use finder_fs::folder_icon::Decoration;
 use finder_fs::ops::Op;
 use finder_fs::servers::same_host;
 use finder_fs::sidebar::{Listed, Special, VolumeSettings};
@@ -12,6 +13,7 @@ use native_gpui::sidebar::{
     NativeSidebar, SidebarDrop, SidebarExpand, SidebarIcon, SidebarItem, SidebarMove,
     SidebarOptions, sidebar_group, sidebar_item, system_symbol,
 };
+use native_gpui::tokens::SystemColor;
 use native_gpui::{CheckState, Material};
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSAlert, NSAlertSecondButtonReturn, NSRunningApplication};
@@ -25,7 +27,7 @@ use crate::app::FinderDemo;
 use crate::data::{intern, intern_path, is_trash, is_volume_root, server_symbol};
 use crate::locations::{COMPUTER, networked_name};
 use crate::ops::After;
-use crate::prefs;
+use crate::prefs::{self, SidebarArt};
 use crate::tags::tag_system_color;
 
 const SIDEBAR_W: f32 = 216.;
@@ -52,10 +54,16 @@ thread_local! {
     static LAST: RefCell<Vec<Group>> = const { RefCell::new(Vec::new()) };
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Glyph {
     Symbol(&'static str),
+    TintedSymbol(&'static str, SystemColor),
     SymbolOr(&'static str, &'static str),
+    TintedSymbolOr(&'static str, &'static str, SystemColor),
+    Svg(&'static str),
+    TintedSvg(&'static str, SystemColor),
+    Emoji(&'static str),
+    FileIcon(&'static str),
     Tag(u8),
     AllTags,
 }
@@ -64,7 +72,15 @@ impl Glyph {
     fn icon(self) -> SidebarIcon {
         match self {
             Glyph::Symbol(name) => SidebarIcon::Symbol(name.into()),
+            Glyph::TintedSymbol(name, color) => SidebarIcon::TintedSymbol(name.into(), color),
             Glyph::SymbolOr(name, art) => SidebarIcon::SymbolOrResource(name.into(), art.into()),
+            Glyph::TintedSymbolOr(name, art, color) => {
+                SidebarIcon::TintedSymbolOrResource(name.into(), art.into(), color)
+            }
+            Glyph::Svg(svg) => SidebarIcon::Svg(svg.into()),
+            Glyph::TintedSvg(svg, color) => SidebarIcon::TintedSvg(svg.into(), color),
+            Glyph::Emoji(text) => SidebarIcon::Emoji(text.into()),
+            Glyph::FileIcon(path) => SidebarIcon::FileIcon(path.into()),
             Glyph::Tag(color) => match tag_system_color(color) {
                 Some(color) => SidebarIcon::TintedSymbol("circlebadge.fill".into(), color),
                 None => SidebarIcon::Symbol("circlebadge".into()),
@@ -106,8 +122,78 @@ fn row(id: &'static str, title: impl Into<SharedString>, glyph: Glyph) -> Row {
     }
 }
 
+fn folder_color(path: &Path) -> Option<SystemColor> {
+    let tags = crate::tags::held_tags(path);
+    tags.iter()
+        .rev()
+        .find_map(|tag| tag_system_color(tag.color))
+        .or_else(|| {
+            let label = ((finder_fs::flags::of(path) >> 1) & 0x7) as u8;
+            tag_system_color(label)
+        })
+}
+
+fn customized_glyph(id: &str, path: Option<&Path>, base: Glyph) -> Glyph {
+    let pref = prefs::sidebar_icon(id);
+    let color = match pref.as_ref().and_then(|p| p.color) {
+        Some(c) => tag_system_color(c),
+        None => path.and_then(folder_color),
+    };
+    if let Some(art) = pref.as_ref().and_then(|p| p.art.as_ref()) {
+        match art {
+            SidebarArt::Svg(svg) => {
+                let svg = intern(svg);
+                return match color {
+                    Some(color) => Glyph::TintedSvg(svg, color),
+                    None => Glyph::Svg(svg),
+                };
+            }
+            SidebarArt::Symbol(name) if system_symbol(name).is_some() => {
+                let name = intern(name);
+                return match color {
+                    Some(color) => Glyph::TintedSymbol(name, color),
+                    None => Glyph::Symbol(name),
+                };
+            }
+            SidebarArt::Emoji(emoji) if !emoji.is_empty() => {
+                return Glyph::Emoji(intern(emoji));
+            }
+            _ => {}
+        }
+    }
+    if let Some(path) = path {
+        if let Some(svg) = finder_fs::folder_icon::read_svg(path) {
+            let svg = intern(&svg);
+            return match color {
+                Some(color) => Glyph::TintedSvg(svg, color),
+                None => Glyph::Svg(svg),
+            };
+        }
+        match finder_fs::folder_icon::read(path) {
+            Some(Decoration::Symbol(name)) if system_symbol(&name).is_some() => {
+                let name = intern(&name);
+                return match color {
+                    Some(color) => Glyph::TintedSymbol(name, color),
+                    None => Glyph::Symbol(name),
+                };
+            }
+            Some(Decoration::Emoji(emoji)) if !emoji.is_empty() => {
+                return Glyph::Emoji(intern(&emoji));
+            }
+            _ if path.join("Icon\r").exists() => return Glyph::FileIcon(intern_path(path)),
+            _ => {}
+        }
+    }
+    match (base, color) {
+        (Glyph::Symbol(name), Some(color)) => Glyph::TintedSymbol(name, color),
+        (Glyph::SymbolOr(name, art), Some(color)) => Glyph::TintedSymbolOr(name, art, color),
+        _ => base,
+    }
+}
+
 fn glyph_of(path: &Path) -> Glyph {
     use Standard::*;
+    let id = intern_path(path);
     let standard = [
         (Applications, APPLICATIONS),
         (Desktop, Glyph::Symbol("menubar.dock.rectangle")),
@@ -120,23 +206,23 @@ fn glyph_of(path: &Path) -> Glyph {
     ];
     for (which, glyph) in standard {
         if finder_fs::volumes::standard(which).is_some_and(|it| it == path) {
-            return glyph;
+            return customized_glyph(id, Some(path), glyph);
         }
     }
-    let id = intern_path(path);
     if is_trash(id) {
-        return Glyph::Symbol("trash");
+        return customized_glyph(id, Some(path), Glyph::Symbol("trash"));
     }
     if let Some(volume) = crate::data::volume_at(id) {
-        return match (volume.network, volume.ejectable) {
-            (true, _) => server_glyph(volume.server.unwrap_or(volume.name)),
-            (_, true) => Glyph::Symbol("externaldrive"),
-            _ => Glyph::Symbol("internaldrive"),
+        let (base, disk) = match (volume.network, volume.ejectable) {
+            (true, _) => (server_glyph(volume.server.unwrap_or(volume.name)), None),
+            (_, true) => (Glyph::Symbol("externaldrive"), Some(path)),
+            _ => (Glyph::Symbol("internaldrive"), Some(path)),
         };
+        return customized_glyph(id, disk, base);
     }
     let home = finder_fs::volumes::standard(Home).unwrap_or_default();
     let in_home = |leaf: &str| path == home.join(leaf);
-    match path.to_string_lossy().as_ref() {
+    let base = match path.to_string_lossy().as_ref() {
         "/Applications" => APPLICATIONS,
         "/Applications/Utilities" => Glyph::Symbol("wrench.and.screwdriver.fill"),
         "/Library" | "/System/Library" => Glyph::Symbol("building.classical.columns"),
@@ -146,7 +232,37 @@ fn glyph_of(path: &Path) -> Glyph {
         _ if in_home("Library") => Glyph::Symbol("building.classical.columns"),
         _ if in_home("Applications") => APPLICATIONS,
         _ => pinned_glyph(path),
+    };
+    customized_glyph(id, Some(path), base)
+}
+
+/// Default SF Symbol name for previewing a sidebar row that has no local file icon.
+pub(crate) fn preview_symbol(id: &str) -> &'static str {
+    if id == crate::search::RECENTS {
+        return "clock";
     }
+    if id == crate::locations::AIRDROP {
+        return "airdrop";
+    }
+    if id == crate::locations::NETWORK {
+        return "network";
+    }
+    if id == crate::locations::COMPUTER {
+        return intern(&crate::locations::computer_symbol());
+    }
+    if crate::remote::is_remote(id) {
+        return match server_glyph(&crate::remote::host(id)) {
+            Glyph::Symbol(name) => name,
+            _ => "display",
+        };
+    }
+    if is_trash(id) {
+        return "trash";
+    }
+    if finder_fs::icloud::drive().is_some_and(|drive| drive == Path::new(id)) {
+        return "icloud";
+    }
+    "folder"
 }
 
 fn pinned_title(path: &Path) -> String {
@@ -196,15 +312,34 @@ fn listed_row(listed: Listed, location: bool) -> Option<Row> {
         _ => return None,
     };
     let glyph = match listed.special {
-        Some(ICloudDrive) => Glyph::Symbol("icloud"),
-        Some(FileProvider) => provider_glyph(listed.path.as_deref()),
-        Some(AirDrop) => Glyph::SymbolOr("airdrop", "SidebarAirDrop"),
-        Some(Network) => Glyph::Symbol("network"),
-        Some(Trash) => Glyph::Symbol("trash"),
-        Some(Computer) => Glyph::Symbol(intern(&crate::locations::computer_symbol())),
-        _ if listed.network => server_glyph(listed.server.as_deref().unwrap_or(&listed.title)),
-        _ if listed.ejectable => Glyph::Symbol("externaldrive"),
-        None if location => Glyph::Symbol("internaldrive"),
+        Some(ICloudDrive) => {
+            customized_glyph(id, listed.path.as_deref(), Glyph::Symbol("icloud"))
+        }
+        Some(FileProvider) => {
+            let base = provider_glyph(listed.path.as_deref());
+            customized_glyph(id, listed.path.as_deref(), base)
+        }
+        Some(AirDrop) => {
+            customized_glyph(id, None, Glyph::SymbolOr("airdrop", "SidebarAirDrop"))
+        }
+        Some(Network) => customized_glyph(id, None, Glyph::Symbol("network")),
+        Some(Trash) => customized_glyph(id, listed.path.as_deref(), Glyph::Symbol("trash")),
+        Some(Computer) => customized_glyph(
+            id,
+            None,
+            Glyph::Symbol(intern(&crate::locations::computer_symbol())),
+        ),
+        _ if listed.network => customized_glyph(
+            id,
+            None,
+            server_glyph(listed.server.as_deref().unwrap_or(&listed.title)),
+        ),
+        _ if listed.ejectable => {
+            customized_glyph(id, listed.path.as_deref(), Glyph::Symbol("externaldrive"))
+        }
+        None if location => {
+            customized_glyph(id, listed.path.as_deref(), Glyph::Symbol("internaldrive"))
+        }
         _ => glyph_of(Path::new(id)),
     };
     let title = match listed.special {
@@ -410,6 +545,7 @@ pub(crate) fn set_row_shown(shown: Shown, on: bool) {
 /// The row a settings checkbox stands for, so ticking it undoes "Remove from Sidebar".
 fn row_id(shown: Shown) -> Option<&'static str> {
     let which = match shown {
+        Shown::Recents => return Some(crate::search::RECENTS),
         Shown::AirDrop => return Some(crate::locations::AIRDROP),
         Shown::Bonjour => return Some(crate::locations::NETWORK),
         Shown::Computer => return Some(COMPUTER),
@@ -579,7 +715,7 @@ pub(crate) fn groups() -> Vec<Group> {
             row(
                 crate::search::RECENTS,
                 finder_fs::words::say("Recents").into_owned(),
-                Glyph::Symbol("clock"),
+                customized_glyph(crate::search::RECENTS, None, Glyph::Symbol("clock")),
             ),
         );
     }
@@ -594,7 +730,11 @@ pub(crate) fn groups() -> Vec<Group> {
             drops: true,
             muted: true,
             server: true,
-            ..row(server.path, server.title(), server_glyph(server.known()))
+            ..row(
+                server.path,
+                server.title(),
+                customized_glyph(server.path, None, server_glyph(server.known())),
+            )
         });
         locations.splice(end..end, servers);
         let end = locations
@@ -736,6 +876,14 @@ pub(crate) fn reload_sidebars(cx: &mut App) {
 }
 
 impl FinderDemo {
+    pub(crate) fn sidebar_row_title(&self, id: &str) -> Option<SharedString> {
+        self.sidebar_groups
+            .iter()
+            .flat_map(|group| group.rows.iter())
+            .find(|row| row.id == id)
+            .map(|row| row.title.clone())
+    }
+
     fn sidebar_items(&self) -> Vec<SidebarItem> {
         self.sidebar_groups
             .iter()
@@ -747,6 +895,7 @@ impl FinderDemo {
                         Some(
                             sidebar_item(row.id, row.title.clone())
                                 .icon(row.glyph.icon())
+                                .progress(crate::drive_sync::sidebar_progress_for(row.id))
                                 .ejectable(row.eject)
                                 .accepts_drops(row.drops)
                                 .muted(row.muted),
@@ -769,7 +918,7 @@ impl FinderDemo {
         self.sidebar_follow();
     }
 
-    fn update_sidebar(&self) {
+    pub(crate) fn update_sidebar(&self) {
         let Some(sidebar) = &self.sidebar else {
             return;
         };
@@ -1228,4 +1377,115 @@ struct Refused {
     share: String,
     text: String,
     holder: Option<i32>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn customized_glyph_reads_symbol_color_and_emoji() {
+        let dir = std::env::temp_dir().join(format!(
+            "founder-sidebar-custom-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let id = intern_path(&dir);
+        // Plain folder keeps base glyph.
+        assert_eq!(
+            customized_glyph(id, Some(&dir), Glyph::Symbol("folder")),
+            Glyph::Symbol("folder")
+        );
+
+        // Custom SF symbol without color.
+        finder_fs::folder_icon::write(&dir, Some(&Decoration::Symbol("water.waves".into())))
+            .unwrap();
+        assert_eq!(
+            customized_glyph(id, Some(&dir), Glyph::Symbol("folder")),
+            Glyph::Symbol("water.waves")
+        );
+
+        // Custom SF symbol + FinderInfo color label (Green = 2 -> bits 0x0004).
+        finder_fs::flags::set(&dir, 2 << 1, true).unwrap();
+        assert_eq!(
+            customized_glyph(id, Some(&dir), Glyph::Symbol("folder")),
+            Glyph::TintedSymbol("water.waves", SystemColor::SystemGreen)
+        );
+
+        // Color only (clear custom symbol) tints base folder glyph.
+        finder_fs::folder_icon::write(&dir, None).unwrap();
+        assert_eq!(
+            customized_glyph(id, Some(&dir), Glyph::Symbol("folder")),
+            Glyph::TintedSymbol("folder", SystemColor::SystemGreen)
+        );
+
+        // Custom emoji overrides icon.
+        finder_fs::folder_icon::write(&dir, Some(&Decoration::Emoji("🚀".into()))).unwrap();
+        assert_eq!(
+            customized_glyph(id, Some(&dir), Glyph::Symbol("folder")),
+            Glyph::Emoji("🚀")
+        );
+
+        // Custom SVG picks up folder color as TintedSvg and clears previous decoration.
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></svg>"#;
+        finder_fs::folder_icon::write_svg(&dir, Some(svg)).unwrap();
+        assert_eq!(
+            customized_glyph(id, Some(&dir), Glyph::Symbol("folder")),
+            Glyph::TintedSvg(intern(svg), SystemColor::SystemGreen)
+        );
+        // Clearing decoration also clears SVG.
+        finder_fs::folder_icon::write(&dir, None).unwrap();
+        assert_eq!(
+            customized_glyph(id, Some(&dir), Glyph::Symbol("folder")),
+            Glyph::TintedSymbol("folder", SystemColor::SystemGreen)
+        );
+
+        // SymbolOr fallback resource can also be tinted when a color tag is set.
+        assert_eq!(
+            customized_glyph(id, Some(&dir), APPLICATIONS),
+            Glyph::TintedSymbolOr("appstore", "SidebarApplicationsFolder", SystemColor::SystemGreen)
+        );
+
+        // App-side sidebar override works for virtual items (no disk path) and overrides Icon\r.
+        let virtual_id = intern(&format!("test-virtual-{}", std::process::id()));
+        assert_eq!(
+            customized_glyph(virtual_id, None, Glyph::Symbol("clock")),
+            Glyph::Symbol("clock")
+        );
+        prefs::set_sidebar_icon_art(virtual_id, Some(SidebarArt::Symbol("sparkles".into())));
+        prefs::set_sidebar_icon_color(virtual_id, Some(4));
+        assert_eq!(
+            customized_glyph(virtual_id, None, Glyph::Symbol("clock")),
+            Glyph::TintedSymbol("sparkles", SystemColor::SystemBlue)
+        );
+        // Clearing color & art restores default virtual glyph and removes entry cleanly.
+        prefs::set_sidebar_icon_art(virtual_id, None);
+        prefs::set_sidebar_icon_color(virtual_id, None);
+        assert_eq!(
+            customized_glyph(virtual_id, None, Glyph::Symbol("clock")),
+            Glyph::Symbol("clock")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidebar_menus_expose_customize_for_all_favorites_and_locations() {
+        for group in groups() {
+            if group.id == TAGS {
+                continue;
+            }
+            for r in &group.rows {
+                let menu = crate::menus::sidebar(&SharedString::new_static(r.id));
+                let has_customize = menu
+                    .acts
+                    .iter()
+                    .any(|act| matches!(act, crate::menus::Act::CustomizeFolder(target) if *target == r.id));
+                assert_eq!(menu.entries.len(), menu.acts.len(), "mismatch for {}", r.id);
+                assert!(has_customize, "missing Customize act for {} ({})", r.title, r.id);
+            }
+        }
+    }
 }

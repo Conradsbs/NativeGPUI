@@ -209,6 +209,7 @@ impl FinderDemo {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let folder = rung.folder;
+        crate::drive_sync::watch_path(std::path::Path::new(folder));
         let rows = self.column_listing(folder);
         let previews = self.previews.column;
         let scale = self.scale;
@@ -235,6 +236,10 @@ impl FinderDemo {
         let cursor = self.cursor.clone();
         let menu_row = self.menu_row.clone();
         let ql_icon = self.ql_icon.clone();
+        let drive_feedback = self
+            .drive_feedback
+            .as_ref()
+            .map(|(k, kind, _)| (k.clone(), *kind));
         let chosen = self.selected.snapshot();
         let alone = rung.selected.clone();
         let label = palette.label;
@@ -358,6 +363,43 @@ impl FinderDemo {
                                     .items_center()
                                     .child(dots)
                             }))
+                            .map(|cell| {
+                                if let Some(upload) = crate::drive_sync::file_state_for(&line.key) {
+                                    cell.child(
+                                        div()
+                                            .flex_none()
+                                            .ml(px(4.))
+                                            .child(crate::chrome::drive_banner::inline_upload_badge(
+                                                &upload, lit, false,
+                                            )),
+                                    )
+                                } else if line.row.opens.is_none()
+                                    && renaming.as_ref() != Some(&line.key)
+                                    && crate::drive_sync::drive_root_of(std::path::Path::new(line.key.as_ref()))
+                                        .is_some()
+                                {
+                                    let fb = drive_feedback
+                                        .as_ref()
+                                        .and_then(|(k, kind)| (k == &line.key).then_some(*kind));
+                                    cell.child(
+                                        div()
+                                            .flex_none()
+                                            .ml(px(4.))
+                                            .opacity(if is_selected || fb.is_some() { 1.0 } else { 0.55 })
+                                            .child(
+                                                crate::chrome::drive_banner::drive_column_quick_action(
+                                                    row,
+                                                    line.key.clone(),
+                                                    lit,
+                                                    fb,
+                                                    this.clone(),
+                                                ),
+                                            ),
+                                    )
+                                } else {
+                                    cell
+                                }
+                            })
                             .when(line.row.opens.is_some() && line.row.readable, |cell| {
                                 cell.children(
                                     chevron("chevron.right", CHEVRON, FontWeight::SEMIBOLD, lit)
@@ -382,13 +424,18 @@ impl FinderDemo {
                             .on_drag(
                                 RowDrag {
                                     key: line.key.clone(),
+                                    from: this.clone(),
                                 },
                                 {
                                     let line = line.clone();
                                     move |_, _, _, cx| {
                                         cx.new(|_| RowGhost {
                                             line: line.clone(),
-                                            art: item_art,
+                                            art: look.icons.then(|| {
+                                                crate::art::item_art_cached(
+                                                    &line.row, ICON, scale, previews,
+                                                )
+                                            }),
                                             left: ICON_X,
                                             icon: if look.icons { ICON } else { 0. },
                                             gap: if look.icons {
@@ -399,8 +446,6 @@ impl FinderDemo {
                                             width: content_w - TRAIL - LABEL_X,
                                             text: look.text,
                                             row_h,
-                                            scale,
-                                            previews,
                                             fill: highlight,
                                             ink: highlight_text,
                                         })
@@ -450,6 +495,13 @@ impl FinderDemo {
         let this = cx.entity().downgrade();
         let area =
             drop_lands::<RowDrag>(area, key.clone(), folder, Lit::Outline(edge), this.clone());
+        let area = drop_lands::<crate::views::icon::TileDrag>(
+            area,
+            key.clone(),
+            folder,
+            Lit::Outline(edge),
+            this.clone(),
+        );
         let area = drop_lands::<ExternalPaths>(area, key, folder, Lit::Outline(edge), this.clone());
         let column = div()
             .id(("ng.finder.column", index))

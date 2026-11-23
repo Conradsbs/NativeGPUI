@@ -71,6 +71,7 @@ pub(crate) use wrapper_element;
 pub fn native_root(child: impl IntoElement) -> NativeRoot {
     NativeRoot {
         child: child.into_any_element(),
+        hide_traffic_lights: false,
     }
 }
 
@@ -136,16 +137,27 @@ wrapper_element!(NativeOpacity);
 
 pub struct NativeRoot {
     child: AnyElement,
+    hide_traffic_lights: bool,
 }
 
 impl NativeRoot {
+    /// Hides all three traffic-light buttons instead of keeping the close button.
+    pub fn hide_traffic_lights(mut self) -> Self {
+        self.hide_traffic_lights = true;
+        self
+    }
+
     fn paint(&mut self, _: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
         window.on_mouse_event(|_: &MouseDownEvent, phase, window, _| {
             if phase == DispatchPhase::Capture {
                 focus_gpui(window);
             }
         });
-        crate::chrome::window_chrome::no_traffic_lights(window);
+        if self.hide_traffic_lights {
+            crate::chrome::window_chrome::no_traffic_lights(window);
+        } else {
+            crate::chrome::window_chrome::close_button_only(window);
+        }
         self.child.paint(window, cx);
         NativeHost::get(window, cx).commit();
     }

@@ -40,6 +40,7 @@ use objc2_foundation::{
 };
 use objc2_quartz_core::CATransaction;
 
+use super::liquid_toolbar::LiquidToolbarAttachment;
 use crate::bridge::appkit::{Container, draw_now, gpui_view, gpui_window, to_rect};
 use crate::bridge::host::element_key;
 use crate::controls::menu::{MenuEntry, sync_menu};
@@ -743,6 +744,7 @@ pub enum ToolbarItem {
         entries: Vec<MenuEntry>,
         tool_tip: Option<String>,
         enabled: bool,
+        shows_indicator: bool,
         on_select: Option<ToolbarIndexHandler>,
         on_open: Option<ToolbarEntriesBuilder>,
     },
@@ -831,6 +833,7 @@ impl ToolbarItem {
             entries: entries.into_iter().collect(),
             tool_tip: None,
             enabled: true,
+            shows_indicator: true,
             on_select: None,
             on_open: None,
         }
@@ -931,6 +934,16 @@ impl ToolbarItem {
     ) -> Self {
         if let ToolbarItem::Menu { on_open, .. } = &mut self {
             *on_open = Some(Rc::new(build));
+        }
+        self
+    }
+
+    pub fn shows_indicator(mut self, show: bool) -> Self {
+        if let ToolbarItem::Menu {
+            shows_indicator, ..
+        } = &mut self
+        {
+            *shows_indicator = show;
         }
         self
     }
@@ -1045,6 +1058,7 @@ struct ToolbarIvars {
     built: RefCell<Vec<(String, Retained<NSToolbarItem>)>>,
     customization: RefCell<Option<ToolbarCustomization>>,
     monitor: RefCell<Option<Retained<AnyObject>>>,
+    liquid: RefCell<Option<Retained<LiquidToolbarAttachment>>>,
     // Weak: the window owns the toolbar, which owns this delegate.
     window: Weak<NSWindow>,
     cx: AsyncWindowContext,
@@ -1256,6 +1270,7 @@ impl ToolbarDelegate {
             built: RefCell::new(Vec::new()),
             customization: RefCell::new(None),
             monitor: RefCell::new(None),
+            liquid: RefCell::new(None),
             window: Weak::new(window),
             cx,
         });
@@ -1301,11 +1316,23 @@ impl ToolbarDelegate {
         let Some(theme) = (unsafe { content.superview() }) else {
             return false;
         };
-        let inside = theme
-            .hitTest(point)
-            .is_some_and(|hit| hit.isDescendantOf(&content));
-        if !inside || !toolbar.isVisible() {
+        let Some(hit) = theme.hitTest(point) else {
             return false;
+        };
+        if !hit.isDescendantOf(&content) || !toolbar.isVisible() {
+            return false;
+        }
+        // Let full-height sidebar rows (like `Recents`) keep their own context menu even when
+        // their upper edge overlaps the transparent titlebar band.
+        let mut cur = Some(hit);
+        while let Some(view) = cur {
+            if view.menu().is_some() {
+                return false;
+            }
+            if ptr::eq(&*view, &*content) {
+                break;
+            }
+            cur = unsafe { view.superview() };
         }
         let Some((menu, view)) = toolbar_menu(&theme, &content, event) else {
             return false;
@@ -1525,6 +1552,7 @@ impl ToolbarDelegate {
                 symbol,
                 label,
                 entries,
+                shows_indicator,
                 on_open,
                 ..
             } => {
@@ -1536,7 +1564,7 @@ impl ToolbarDelegate {
                     item.setImage(Some(&image));
                 }
                 // No action on the item: with one, only the chevron half would open the menu.
-                item.setShowsIndicator(true);
+                item.setShowsIndicator(shows_indicator);
                 let menu = NSMenu::new(mtm);
                 if on_open.is_some() {
                     menu.setDelegate(Some(ProtocolObject::from_ref(self)));
@@ -1751,6 +1779,8 @@ pub struct ToolbarCustomization {
     pub initial: Vec<String>,
     /// Runs on every item built, the palette's copies included.
     pub finish: fn(&NSToolbarItem),
+    /// Uses custom Liquid Glass (`LiquidKit`-style) interactive controls for toolbar buttons.
+    pub liquid: bool,
 }
 
 /// Conflicts with `traffic_light_position`.
@@ -1866,6 +1896,13 @@ fn install_toolbar(
         toolbar.setVisible(true);
         *host.ivars().toolbar_installed.borrow_mut() = Some((style, identifiers));
     }
+    if customization.is_some_and(|c| c.liquid) && delegate.ivars().liquid.borrow().is_none() {
+        *delegate.ivars().liquid.borrow_mut() =
+            Some(LiquidToolbarAttachment::attach(mtm, &ns_window));
+    }
+    if let Some(liquid) = &*delegate.ivars().liquid.borrow() {
+        liquid.ensure_tracking();
+    }
     delegate.refresh();
 }
 
@@ -1971,6 +2008,26 @@ pub fn no_traffic_lights(window: &Window) {
     let ns_window = gpui_window(window);
     for which in [
         NSWindowButton::CloseButton,
+        NSWindowButton::MiniaturizeButton,
+        NSWindowButton::ZoomButton,
+    ] {
+        if let Some(button) = ns_window.standardWindowButton(which) {
+            if !button.isHidden() {
+                button.setHidden(true);
+            }
+        }
+    }
+}
+
+/// Keeps the close traffic-light button visible while hiding minimize and zoom.
+pub fn close_button_only(window: &Window) {
+    let ns_window = gpui_window(window);
+    if let Some(close) = ns_window.standardWindowButton(NSWindowButton::CloseButton) {
+        if close.isHidden() {
+            close.setHidden(false);
+        }
+    }
+    for which in [
         NSWindowButton::MiniaturizeButton,
         NSWindowButton::ZoomButton,
     ] {
