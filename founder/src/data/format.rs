@@ -130,7 +130,7 @@ fn minutes_ago(seconds: f64, short: bool) -> Option<SharedString> {
     thread_local! {
         static FORMATTERS: [Retained<NSRelativeDateTimeFormatter>; 2] = [
             NSRelativeDateTimeFormatterUnitsStyle::Full,
-            NSRelativeDateTimeFormatterUnitsStyle::Short,
+            NSRelativeDateTimeFormatterUnitsStyle::Abbreviated,
         ]
         .map(|style| {
             let formatter = NSRelativeDateTimeFormatter::new();
@@ -687,6 +687,9 @@ mod tests {
         let last = list_date(ago(59. * 60. + 50.), 2, true);
         assert!(last.contains("59") && !last.contains(':'), "{last}");
         assert!(NEXT_MINUTE.get().is_finite());
+        let tight = list_date(ago(2. * 60. + 5.), 3, true);
+        assert!(tight.contains('2') && !tight.contains('.'), "{tight}");
+        println!("wide: {five} | tight: {tight}");
     }
 
     #[test]
