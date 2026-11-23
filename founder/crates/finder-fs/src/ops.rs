@@ -26,8 +26,8 @@ mod temp;
 pub mod transfer;
 
 pub use quick::{
-    FRAME_RATES, ImageFormat, ImageSize, MediaFormat, MediaQuality, MediaSettings, Quick,
-    RESOLUTIONS, size_label,
+    FRAME_RATES, ImageFormat, ImageSize, MediaFacts, MediaFormat, MediaSettings, Quick,
+    RESOLUTIONS, estimate, probe, size_label,
 };
 pub(crate) use quick::convert_media;
 pub use temp::{Cleaned, clean_temps};

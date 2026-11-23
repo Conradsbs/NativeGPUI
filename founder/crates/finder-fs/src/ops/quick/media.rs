@@ -34,12 +34,6 @@ pub enum MediaFormat {
     Png,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MediaQuality {
-    High,
-    Medium,
-    Low,
-}
 
 /// What Convert Media makes of each item.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -49,7 +43,8 @@ pub struct MediaSettings {
     pub resolution: Option<u32>,
     /// Frames per second, never above the source's; `None` keeps the source's.
     pub frame_rate: Option<u32>,
-    pub quality: MediaQuality,
+    /// From 0, smallest, to 1, best. With a size limit, the most it may spend.
+    pub quality: f64,
     /// The most bytes each converted file may take. Quality gives way to it.
     pub target_bytes: Option<u64>,
     /// A movie's sound goes along.
@@ -131,41 +126,17 @@ impl MediaFormat {
     }
 }
 
-impl MediaQuality {
-    pub const ALL: [MediaQuality; 3] = [MediaQuality::High, MediaQuality::Medium, MediaQuality::Low];
+/// Bits per pixel per frame for H.264; HEVC needs about 60 % of it.
+fn bits_per_pixel(quality: f64) -> f64 {
+    0.03 + 0.11 * quality.clamp(0., 1.)
+}
 
-    pub fn title(self) -> &'static str {
-        match self {
-            MediaQuality::High => "High",
-            MediaQuality::Medium => "Medium",
-            MediaQuality::Low => "Low",
-        }
-    }
+fn audio_bits(quality: f64) -> f64 {
+    96_000. + 160_000. * quality.clamp(0., 1.)
+}
 
-    /// Bits per pixel per frame for H.264; HEVC needs about 60 % of it.
-    fn bits_per_pixel(self) -> f64 {
-        match self {
-            MediaQuality::High => 0.12,
-            MediaQuality::Medium => 0.07,
-            MediaQuality::Low => 0.04,
-        }
-    }
-
-    fn audio_bits(self) -> f64 {
-        match self {
-            MediaQuality::High => 192_000.,
-            MediaQuality::Medium => 128_000.,
-            MediaQuality::Low => 96_000.,
-        }
-    }
-
-    fn still_quality(self) -> f64 {
-        match self {
-            MediaQuality::High => 0.9,
-            MediaQuality::Medium => 0.75,
-            MediaQuality::Low => 0.55,
-        }
-    }
+fn still_quality(quality: f64) -> f64 {
+    0.4 + 0.55 * quality.clamp(0., 1.)
 }
 
 /// `1500000` → "1.5 MB", as Finder counts.
@@ -270,10 +241,10 @@ fn convert_still(
         Ok(std::fs::metadata(staged)?.len())
     };
     let Some(target) = settings.target_bytes else {
-        write(side, settings.quality.still_quality())?;
+        write(side, still_quality(settings.quality))?;
         return Ok(());
     };
-    let top = settings.quality.still_quality().max(0.9);
+    let top = still_quality(settings.quality);
     for _ in 0..10 {
         let floor = if format == ImageFormat::Png {
             write(side, 1.)?
@@ -472,15 +443,75 @@ fn first_track(asset: &AnyObject, kind: &NSString) -> Option<Retained<AnyObject>
     tracks.firstObject()
 }
 
+/// What a file holds, as far as converting it goes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MediaFacts {
+    /// 0 for a picture.
+    pub seconds: f64,
+    /// Stored width and height; a movie's track may turn them.
+    pub natural: (f64, f64),
+    /// Width and height as shown.
+    pub upright: (f64, f64),
+    pub frame_rate: f64,
+    /// Bits per second the source's picture spends.
+    pub data_rate: f64,
+    pub has_video: bool,
+    pub has_audio: bool,
+    pub bytes: u64,
+}
+
+impl MediaFacts {
+    pub fn is_still(&self) -> bool {
+        self.seconds <= 0.
+    }
+
+    /// The upright picture's shorter side.
+    pub fn shorter(&self) -> f64 {
+        self.upright.0.min(self.upright.1)
+    }
+}
+
+/// Reads `item`'s facts: quick, since nothing is decoded.
+pub fn probe(item: &Path) -> Option<MediaFacts> {
+    autoreleasepool(|_| {
+        let bytes = std::fs::metadata(item).ok()?.len();
+        if let Ok(picture) = Picture::open(item) {
+            let (w, h) = picture.upright();
+            return Some(MediaFacts {
+                seconds: 0.,
+                natural: (picture.width as f64, picture.height as f64),
+                upright: (w as f64, h as f64),
+                frame_rate: 0.,
+                data_rate: 0.,
+                has_video: true,
+                has_audio: false,
+                bytes,
+            });
+        }
+        let mut facts = Source::open(item).ok()?.facts;
+        facts.bytes = bytes;
+        Some(facts)
+    })
+}
+
+/// About how many bytes converting a movie or sound with `settings` makes; `None` for pictures.
+pub fn estimate(facts: &MediaFacts, settings: &MediaSettings) -> Option<u64> {
+    if facts.is_still() || settings.format.is_still() {
+        return None;
+    }
+    let plan = plan(facts, settings);
+    let bits = plan.size.map_or(0., |_| plan.video_bits) + plan.audio_bits.map_or(0., |bits| audio_step(bits).0);
+    // The container adds a little.
+    let bytes = (bits * facts.seconds / 8. * 1.01) as u64;
+    Some(settings.target_bytes.map_or(bytes, |target| bytes.min(target)))
+}
+
 struct Source {
     asset: Retained<AnyObject>,
-    seconds: f64,
     video: Option<Retained<AnyObject>>,
     audio: Option<Retained<AnyObject>>,
-    natural: (f64, f64),
     transform: Affine,
-    frame_rate: f64,
-    data_rate: f64,
+    facts: MediaFacts,
 }
 
 impl Source {
@@ -520,15 +551,27 @@ impl Source {
             let bits: f32 = unsafe { msg_send![track, estimatedDataRate] };
             (frame_rate, data_rate) = (rate as f64, bits as f64);
         }
+        // A quarter or three-quarter turn swaps the sides.
+        let upright = if transform.b.abs() > 0.5 {
+            (natural.1, natural.0)
+        } else {
+            natural
+        };
         Ok(Source {
+            facts: MediaFacts {
+                seconds,
+                natural,
+                upright,
+                frame_rate,
+                data_rate,
+                has_video: video.is_some(),
+                has_audio: audio.is_some(),
+                bytes: 0,
+            },
             asset,
-            seconds,
             video,
             audio,
-            natural,
             transform,
-            frame_rate,
-            data_rate,
         })
     }
 }
@@ -552,48 +595,47 @@ fn scaled(natural: (f64, f64), shorter: f64) -> (usize, usize) {
     (even(natural.0 * scale), even(natural.1 * scale))
 }
 
-fn plan(source: &Source, settings: &MediaSettings) -> Plan {
-    let picture = settings.format.has_picture() && source.video.is_some();
-    let sound = source.audio.is_some() && (settings.audio || !settings.format.has_picture());
-    let source_rate = if source.frame_rate > 0. {
-        source.frame_rate
+fn plan(facts: &MediaFacts, settings: &MediaSettings) -> Plan {
+    let picture = settings.format.has_picture() && facts.has_video;
+    let sound = facts.has_audio && (settings.audio || !settings.format.has_picture());
+    let facts_rate = if facts.frame_rate > 0. {
+        facts.frame_rate
     } else {
         30.
     };
     let frame_rate = settings
         .frame_rate
         .map(f64::from)
-        .filter(|rate| *rate < source_rate - 0.5);
-    let rate = frame_rate.unwrap_or(source_rate);
-    let source_shorter = source.natural.0.min(source.natural.1);
+        .filter(|rate| *rate < facts_rate - 0.5);
+    let rate = frame_rate.unwrap_or(facts_rate);
+    let facts_shorter = facts.natural.0.min(facts.natural.1);
     let mut shorter = settings
         .resolution
-        .map_or(source_shorter, |limit| (limit as f64).min(source_shorter));
+        .map_or(facts_shorter, |limit| (limit as f64).min(facts_shorter));
     let pixels = |shorter: f64| {
-        let (w, h) = scaled(source.natural, shorter);
+        let (w, h) = scaled(facts.natural, shorter);
         (w * h) as f64
     };
     let hevc_share = if settings.format.hevc() { 0.6 } else { 1. };
     let Some(target) = settings.target_bytes else {
-        let mut video_bits = settings.quality.bits_per_pixel() * hevc_share * pixels(shorter) * rate;
-        if source.data_rate > 0. {
+        let mut video_bits = bits_per_pixel(settings.quality) * hevc_share * pixels(shorter) * rate;
+        if facts.data_rate > 0. {
             // A copy never needs much more than what the source spent on the same pixels.
-            let share = pixels(shorter) / (source.natural.0 * source.natural.1).max(1.);
-            video_bits = video_bits.min(source.data_rate * share * 1.5 / hevc_share.max(0.6));
+            let share = pixels(shorter) / (facts.natural.0 * facts.natural.1).max(1.);
+            video_bits = video_bits.min(facts.data_rate * share * 1.5 / hevc_share.max(0.6));
         }
         return Plan {
-            size: picture.then(|| scaled(source.natural, shorter)),
+            size: picture.then(|| scaled(facts.natural, shorter)),
             frame_rate,
             video_bits: video_bits.max(MIN_VIDEO_BITS),
-            audio_bits: sound.then(|| settings.quality.audio_bits()),
+            audio_bits: sound.then(|| audio_bits(settings.quality)),
         };
     };
-    let budget = target as f64 * 8. * HEADROOM / source.seconds;
-    // A limit is a ceiling: room to spare never makes a file bigger than High would.
+    let budget = target as f64 * 8. * HEADROOM / facts.seconds;
+    // A limit is a ceiling: room to spare never makes a file bigger than its quality would.
     let best = plan(
-        source,
+        facts,
         &MediaSettings {
-            quality: MediaQuality::High,
             target_bytes: None,
             ..*settings
         },
@@ -631,11 +673,26 @@ fn plan(source: &Source, settings: &MediaSettings) -> Plan {
         }
     }
     Plan {
-        size: Some(scaled(source.natural, shorter)),
+        size: Some(scaled(facts.natural, shorter)),
         frame_rate,
         video_bits,
         audio_bits,
     }
+}
+
+/// Thins frames to one per `step` seconds: a frame is kept once it reaches the next slot, and
+/// slots advance by `step` alone, so the rate holds on average whatever the source's.
+fn keeps_frame(next: &mut f64, at: f64, step: f64) -> bool {
+    if next.is_finite() && at + 1e-4 < *next {
+        return false;
+    }
+    *next = if next.is_finite() && at < *next + step {
+        *next + step
+    } else {
+        // The first frame, or one after a gap: slots start again from it.
+        at + step
+    };
+    true
 }
 
 fn convert_timed(
@@ -645,13 +702,13 @@ fn convert_timed(
     progress: &dyn Fn(f64) -> bool,
 ) -> io::Result<()> {
     let source = Source::open(item)?;
-    if !settings.format.has_picture() && source.audio.is_none() {
+    if !settings.format.has_picture() && !source.facts.has_audio {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("\u{201c}{}\u{201d} has no sound.", name_of(item)),
         ));
     }
-    let mut plan = plan(&source, settings);
+    let mut plan = plan(&source.facts, settings);
     // An encoder only keeps to an average; a pass that overshoots goes again with less.
     const PASSES: usize = 3;
     for _ in 0..PASSES {
@@ -764,8 +821,8 @@ fn encode(
     let mut lanes = Vec::new();
     if let (Some((width, height)), Some(track)) = (plan.size, &source.video) {
         let read = dict(&[(unsafe { kCVPixelBufferPixelFormatTypeKey }, int(PIXELS_420V as i64))]);
-        let rate = plan.frame_rate.unwrap_or(if source.frame_rate > 0. {
-            source.frame_rate
+        let rate = plan.frame_rate.unwrap_or(if source.facts.frame_rate > 0. {
+            source.facts.frame_rate
         } else {
             30.
         });
@@ -799,7 +856,7 @@ fn encode(
             msg_send![inputs, assetWriterInputWithMediaType: AVMediaTypeVideo, outputSettings: &*write]
         };
         // The source's turn, its offsets scaled with the picture.
-        let scale = width as f64 / source.natural.0.max(1.);
+        let scale = width as f64 / source.facts.natural.0.max(1.);
         let turn = Affine {
             tx: source.transform.tx * scale,
             ty: source.transform.ty * scale,
@@ -919,16 +976,10 @@ fn encode(
                 // Fewer frames: each kept one stands until the next slot.
                 let keep = match step {
                     Some(step) if at.is_finite() => {
-                        if at + 1e-4 >= next.get() {
-                            next.set(if next.get().is_finite() {
-                                (next.get() + step).max(at - step / 2. + step)
-                            } else {
-                                at + step
-                            });
-                            true
-                        } else {
-                            false
-                        }
+                        let mut slot = next.get();
+                        let keep = keeps_frame(&mut slot, at, step);
+                        next.set(slot);
+                        keep
                     }
                     _ => true,
                 };
@@ -960,7 +1011,7 @@ fn encode(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
         let reached = f64::from_bits(pump.reached.load(Ordering::Relaxed));
-        if !progress((reached / source.seconds).clamp(0., 1.)) {
+        if !progress((reached / source.facts.seconds).clamp(0., 1.)) {
             pump.stop.store(true, Ordering::Relaxed);
         }
     }
@@ -999,23 +1050,16 @@ fn encode(
 mod tests {
     use super::*;
 
-    fn source(natural: (f64, f64), seconds: f64, rate: f64) -> Source {
-        Source {
-            asset: unsafe { msg_send![objc2::class!(NSObject), new] },
+    fn source(natural: (f64, f64), seconds: f64, rate: f64) -> MediaFacts {
+        MediaFacts {
             seconds,
-            video: Some(unsafe { msg_send![objc2::class!(NSObject), new] }),
-            audio: Some(unsafe { msg_send![objc2::class!(NSObject), new] }),
             natural,
-            transform: Affine {
-                a: 1.,
-                b: 0.,
-                c: 0.,
-                d: 1.,
-                tx: 0.,
-                ty: 0.,
-            },
+            upright: natural,
             frame_rate: rate,
             data_rate: 0.,
+            has_video: true,
+            has_audio: true,
+            bytes: 0,
         }
     }
 
@@ -1024,7 +1068,7 @@ mod tests {
             format: MediaFormat::Mp4H264,
             resolution,
             frame_rate: None,
-            quality: MediaQuality::Medium,
+            quality: 0.5,
             target_bytes: target,
             audio: true,
         }
@@ -1040,15 +1084,26 @@ mod tests {
     }
 
     #[test]
-    fn a_roomy_limit_stops_at_high_quality() {
+    fn a_roomy_limit_stops_at_the_quality_chosen() {
         let source = source((1920., 1080.), 10., 30.);
         let roomy = plan(&source, &settings(Some(10_000_000_000), None));
-        let mut high = settings(None, None);
-        high.quality = MediaQuality::High;
-        assert_eq!(roomy.video_bits, plan(&source, &high).video_bits);
+        assert_eq!(roomy.video_bits, plan(&source, &settings(None, None)).video_bits);
         let mut sound = settings(Some(10_000_000_000), None);
         sound.format = MediaFormat::M4a;
-        assert_eq!(plan(&source, &sound).audio_bits, Some(192_000.));
+        assert_eq!(plan(&source, &sound).audio_bits, Some(audio_bits(0.5)));
+    }
+
+    #[test]
+    fn an_estimate_grows_with_quality_and_keeps_to_a_limit() {
+        let source = source((1920., 1080.), 60., 30.);
+        let mut low = settings(None, None);
+        low.quality = 0.;
+        let mut high = low;
+        high.quality = 1.;
+        let (low, high) = (estimate(&source, &low).unwrap(), estimate(&source, &high).unwrap());
+        assert!(low * 3 < high, "{low} {high}");
+        let limited = estimate(&source, &settings(Some(5_000_000), None)).unwrap();
+        assert!((4_500_000..=5_000_000).contains(&limited), "{limited}");
     }
 
     #[test]
@@ -1076,6 +1131,21 @@ mod tests {
         assert_eq!(plan(&source, &wanted).frame_rate, None);
         wanted.frame_rate = Some(24);
         assert_eq!(plan(&source, &wanted).frame_rate, Some(24.));
+    }
+
+    #[test]
+    fn thinned_frames_keep_the_rate_asked_for() {
+        let kept = |from: f64, to: f64, seconds: f64| {
+            let mut next = f64::NEG_INFINITY;
+            (0..(from * seconds).round() as usize)
+                .filter(|frame| keeps_frame(&mut next, *frame as f64 / from, 1. / to))
+                .count()
+        };
+        assert_eq!(kept(30., 24., 10.), 240);
+        assert_eq!(kept(60., 30., 10.), 300);
+        assert_eq!(kept(30., 15., 10.), 150);
+        let kept = kept(30_000. / 1001., 24., 10.);
+        assert!((239..=241).contains(&kept), "{kept}");
     }
 
     #[test]
@@ -1177,7 +1247,7 @@ mod tests {
                 format,
                 resolution: None,
                 frame_rate: None,
-                quality: MediaQuality::Medium,
+                quality: 0.5,
                 target_bytes: None,
                 audio: true,
             }
@@ -1233,6 +1303,13 @@ mod tests {
             assert!(probe(&made, "a", "codec_name").is_empty());
             let kept = frames(&made);
             assert!((119..=121).contains(&kept), "{kept} frames for 8 s at 15 fps");
+            let film = MediaSettings {
+                frame_rate: Some(24),
+                ..wanted(MediaFormat::Mp4H264)
+            };
+            let made = convert_media(&source, &film, &|_| true).unwrap();
+            let kept = frames(&made);
+            assert!((191..=193).contains(&kept), "{kept} frames for 8 s at 24 fps");
             std::fs::remove_dir_all(&dir).unwrap();
         }
 

@@ -217,6 +217,17 @@ pub(crate) fn item(selected: &HashSet<SharedString>, line: &Line) -> Menu {
         menu.item(MenuEntry::item(plain), Act::Compress);
         menu.item(MenuEntry::item(compress).option_alternate(), Act::Compress);
     }
+    let chosen_faces: Vec<_> = if in_selection {
+        selected_lines(selected).map(|line| line.row.face).collect()
+    } else {
+        vec![line.row.face]
+    };
+    if crate::convert_media::MediaKind::of(&chosen_faces).is_some() {
+        menu.item(
+            MenuEntry::item("Convert Media\u{2026}"),
+            Act::Quick(crate::quick_actions::QuickAct::ConvertMedia),
+        );
+    }
     menu.item(MenuEntry::item("Duplicate"), Act::Duplicate);
     menu.item(exactly("Duplicate Exactly"), Act::Duplicate);
     menu.item(MenuEntry::item("Move to…"), Act::MoveTo);
