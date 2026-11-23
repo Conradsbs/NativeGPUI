@@ -16,6 +16,12 @@ use objc2_foundation::{
 use super::{Done, Op, free_path, io_error, name_of, split_name, url};
 use crate::tags::Tag;
 
+mod media;
+
+pub use media::{
+    FRAME_RATES, MediaFormat, MediaQuality, MediaSettings, RESOLUTIONS, convert_media, size_label,
+};
+
 #[derive(Clone, Debug)]
 pub enum Quick {
     Rotate {
@@ -37,6 +43,11 @@ pub enum Quick {
         end: f64,
         into: PathBuf,
         tags: Vec<String>,
+    },
+    /// Each item re-encoded beside itself.
+    ConvertMedia {
+        items: Vec<PathBuf>,
+        settings: MediaSettings,
     },
 }
 
@@ -116,7 +127,8 @@ impl Quick {
             Quick::Rotate { items, .. }
             | Quick::CreatePdf(items)
             | Quick::Convert { items, .. }
-            | Quick::RemoveBackground(items) => items,
+            | Quick::RemoveBackground(items)
+            | Quick::ConvertMedia { items, .. } => items,
             Quick::Trim { item, .. } => std::slice::from_ref(item),
         }
     }
@@ -129,6 +141,7 @@ impl Quick {
             Quick::Convert { .. } => "Convert Image",
             Quick::RemoveBackground(_) => "Remove Background",
             Quick::Trim { .. } => "Trim",
+            Quick::ConvertMedia { .. } => "Convert Media",
         }
     }
 }
@@ -151,6 +164,16 @@ pub(super) fn perform(quick: Quick) -> io::Result<Done> {
             into,
             tags,
         } => trim(&item, start, end, &into, &tags),
+        Quick::ConvertMedia { items, settings } => {
+            let results = items
+                .iter()
+                .map(|item| convert_media(item, &settings, &|_| true))
+                .collect::<io::Result<Vec<_>>>()?;
+            Ok(Done {
+                undo: Some(Op::DeleteImmediately(results.clone())),
+                results,
+            })
+        }
     })
 }
 

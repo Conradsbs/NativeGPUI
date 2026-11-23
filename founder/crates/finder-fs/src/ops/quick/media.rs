@@ -1,0 +1,1340 @@
+//! Convert Media: re-encodes a movie, a sound or a picture to a chosen format, resolution, frame
+//! rate and quality, or to fit a file size.
+
+use std::cell::Cell;
+use std::ffi::{CStr, c_char, c_void};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use block2::RcBlock;
+use objc2::encode::{Encoding, RefEncode};
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::{AnyClass, AnyObject, Bool};
+use objc2::{Message, msg_send};
+use objc2_foundation::{NSArray, NSCopying, NSDictionary, NSError, NSNumber, NSString};
+
+use super::{
+    Affine, CFRelease, ImageFormat, Owned, Picture, Ref, Time, beside, cf, dict, key, number,
+    object, staging, stem, unreadable, upright_properties,
+};
+use crate::ops::{io_error, name_of, split_name, url};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaFormat {
+    Mp4H264,
+    Mp4Hevc,
+    MovHevc,
+    M4a,
+    Jpeg,
+    Heif,
+    Png,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaQuality {
+    High,
+    Medium,
+    Low,
+}
+
+/// What Convert Media makes of each item.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MediaSettings {
+    pub format: MediaFormat,
+    /// The shorter side in pixels, never above the source's; `None` keeps the source's.
+    pub resolution: Option<u32>,
+    /// Frames per second, never above the source's; `None` keeps the source's.
+    pub frame_rate: Option<u32>,
+    pub quality: MediaQuality,
+    /// The most bytes each converted file may take. Quality gives way to it.
+    pub target_bytes: Option<u64>,
+    /// A movie's sound goes along.
+    pub audio: bool,
+}
+
+/// Shorter sides offered, with how they are named.
+pub const RESOLUTIONS: [(u32, &str); 7] = [
+    (2160, "2160p (4K)"),
+    (1440, "1440p"),
+    (1080, "1080p"),
+    (720, "720p"),
+    (540, "540p"),
+    (480, "480p"),
+    (360, "360p"),
+];
+
+pub const FRAME_RATES: [u32; 4] = [60, 30, 24, 15];
+
+impl MediaFormat {
+    pub const MOVIE: [MediaFormat; 4] = [
+        MediaFormat::Mp4H264,
+        MediaFormat::Mp4Hevc,
+        MediaFormat::MovHevc,
+        MediaFormat::M4a,
+    ];
+    pub const SOUND: [MediaFormat; 1] = [MediaFormat::M4a];
+    pub const PICTURE: [MediaFormat; 3] = [MediaFormat::Jpeg, MediaFormat::Heif, MediaFormat::Png];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            MediaFormat::Mp4H264 => "MPEG-4 (H.264)",
+            MediaFormat::Mp4Hevc => "MPEG-4 (HEVC)",
+            MediaFormat::MovHevc => "QuickTime (HEVC)",
+            MediaFormat::M4a => "Audio Only (AAC)",
+            MediaFormat::Jpeg => "JPEG",
+            MediaFormat::Heif => "HEIF",
+            MediaFormat::Png => "PNG",
+        }
+    }
+
+    pub fn ext(self) -> &'static str {
+        match self {
+            MediaFormat::Mp4H264 | MediaFormat::Mp4Hevc => "mp4",
+            MediaFormat::MovHevc => "mov",
+            MediaFormat::M4a => "m4a",
+            MediaFormat::Jpeg => "jpeg",
+            MediaFormat::Heif => "heic",
+            MediaFormat::Png => "png",
+        }
+    }
+
+    pub fn has_picture(self) -> bool {
+        self != MediaFormat::M4a
+    }
+
+    pub fn is_still(self) -> bool {
+        matches!(
+            self,
+            MediaFormat::Jpeg | MediaFormat::Heif | MediaFormat::Png
+        )
+    }
+
+    pub fn is_lossy(self) -> bool {
+        self != MediaFormat::Png
+    }
+
+    fn hevc(self) -> bool {
+        matches!(self, MediaFormat::Mp4Hevc | MediaFormat::MovHevc)
+    }
+
+    fn still(self) -> Option<ImageFormat> {
+        match self {
+            MediaFormat::Jpeg => Some(ImageFormat::Jpeg),
+            MediaFormat::Heif => Some(ImageFormat::Heif),
+            MediaFormat::Png => Some(ImageFormat::Png),
+            _ => None,
+        }
+    }
+}
+
+impl MediaQuality {
+    pub const ALL: [MediaQuality; 3] = [MediaQuality::High, MediaQuality::Medium, MediaQuality::Low];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            MediaQuality::High => "High",
+            MediaQuality::Medium => "Medium",
+            MediaQuality::Low => "Low",
+        }
+    }
+
+    /// Bits per pixel per frame for H.264; HEVC needs about 60 % of it.
+    fn bits_per_pixel(self) -> f64 {
+        match self {
+            MediaQuality::High => 0.12,
+            MediaQuality::Medium => 0.07,
+            MediaQuality::Low => 0.04,
+        }
+    }
+
+    fn audio_bits(self) -> f64 {
+        match self {
+            MediaQuality::High => 192_000.,
+            MediaQuality::Medium => 128_000.,
+            MediaQuality::Low => 96_000.,
+        }
+    }
+
+    fn still_quality(self) -> f64 {
+        match self {
+            MediaQuality::High => 0.9,
+            MediaQuality::Medium => 0.75,
+            MediaQuality::Low => 0.55,
+        }
+    }
+}
+
+/// `1500000` → "1.5 MB", as Finder counts.
+pub fn size_label(bytes: u64) -> String {
+    let (value, unit) = match bytes {
+        b if b >= 1_000_000_000 => (b as f64 / 1e9, "GB"),
+        b if b >= 1_000_000 => (b as f64 / 1e6, "MB"),
+        b => (b as f64 / 1e3, "KB"),
+    };
+    let rounded = (value * 10.).round() / 10.;
+    if rounded.fract() == 0. {
+        format!("{} {unit}", rounded as u64)
+    } else {
+        format!("{rounded} {unit}")
+    }
+}
+
+fn resolution_label(shorter: u32) -> String {
+    format!("{shorter}p")
+}
+
+/// Where `item` converted lands: beside it, named for what changed.
+fn destination(item: &Path, settings: &MediaSettings) -> PathBuf {
+    let mut parts = vec![stem(item)];
+    if let Some(shorter) = settings.resolution.filter(|_| settings.format.has_picture()) {
+        parts.push(resolution_label(shorter));
+    }
+    if let Some(bytes) = settings.target_bytes {
+        parts.push(size_label(bytes));
+    }
+    let same_ext = split_name(&name_of(item))
+        .1
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(settings.format.ext()));
+    if parts.len() == 1 && same_ext {
+        parts.push("Converted".to_string());
+    }
+    beside(item, format!("{}.{}", parts.join(" "), settings.format.ext()))
+}
+
+fn cancelled() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "The conversion was stopped.")
+}
+
+fn too_small(item: &Path, bytes: u64) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "\u{201c}{}\u{201d} can\u{2019}t be made as small as {}.",
+            name_of(item),
+            size_label(bytes)
+        ),
+    )
+}
+
+/// Converts `item`; `progress` hears how far along it is, from 0 to 1, and stops it by answering false.
+pub fn convert_media(
+    item: &Path,
+    settings: &MediaSettings,
+    progress: &dyn Fn(f64) -> bool,
+) -> io::Result<PathBuf> {
+    autoreleasepool(|_| {
+        let dest = destination(item, settings);
+        let staged = staging(&dest);
+        let _ = std::fs::remove_file(&staged);
+        let made = match settings.format.still() {
+            Some(format) => convert_still(item, settings, format, &staged),
+            None => convert_timed(item, settings, &staged, progress),
+        };
+        if let Err(err) = made {
+            let _ = std::fs::remove_file(&staged);
+            return Err(err);
+        }
+        if let Err(err) = std::fs::rename(&staged, &dest) {
+            let _ = std::fs::remove_file(&staged);
+            return Err(err);
+        }
+        Ok(dest)
+    })
+}
+
+// MARK: Pictures
+
+fn convert_still(
+    item: &Path,
+    settings: &MediaSettings,
+    format: ImageFormat,
+    staged: &Path,
+) -> io::Result<()> {
+    let picture = Picture::open(item)?;
+    let (w, h) = picture.upright();
+    let (longest, shorter) = (w.max(h), w.min(h).max(1));
+    let mut side = match settings.resolution {
+        Some(limit) if (limit as usize) < shorter => {
+            (longest as f64 * limit as f64 / shorter as f64).round() as usize
+        }
+        _ => longest,
+    };
+    let metadata = upright_properties(picture.properties.as_deref());
+    let write = |side: usize, quality: f64| -> io::Result<u64> {
+        let image = picture.render(side).ok_or_else(|| unreadable(item))?;
+        write_still(staged, format, image.0, &metadata, quality)?;
+        Ok(std::fs::metadata(staged)?.len())
+    };
+    let Some(target) = settings.target_bytes else {
+        write(side, settings.quality.still_quality())?;
+        return Ok(());
+    };
+    let top = settings.quality.still_quality().max(0.9);
+    for _ in 0..10 {
+        let floor = if format == ImageFormat::Png {
+            write(side, 1.)?
+        } else {
+            let at_top = write(side, top)?;
+            if at_top <= target {
+                return Ok(());
+            }
+            let floor = write(side, 0.05)?;
+            if floor <= target {
+                // The best quality that still fits, to within 1/64.
+                let (mut low, mut high) = (0.05, top);
+                for _ in 0..6 {
+                    let mid = (low + high) / 2.;
+                    if write(side, mid)? <= target {
+                        low = mid;
+                    } else {
+                        high = mid;
+                    }
+                }
+                write(side, low)?;
+                return Ok(());
+            }
+            floor
+        };
+        if floor <= target {
+            return Ok(());
+        }
+        // Bytes go roughly with pixels, so with the square of the side.
+        let shrink = ((target as f64 / floor as f64).sqrt() * 0.95).min(0.9);
+        let smaller = (side as f64 * shrink).floor() as usize;
+        if smaller < 16 {
+            break;
+        }
+        side = smaller;
+    }
+    Err(too_small(item, target))
+}
+
+#[link(name = "ImageIO", kind = "framework")]
+unsafe extern "C" {
+    fn CGImageDestinationCreateWithURL(url: Ref, kind: Ref, count: usize, options: Ref) -> Ref;
+    fn CGImageDestinationAddImage(dest: Ref, image: Ref, properties: Ref);
+    fn CGImageDestinationFinalize(dest: Ref) -> bool;
+    static kCGImageDestinationLossyCompressionQuality: Ref;
+}
+
+fn write_still(
+    dest: &Path,
+    format: ImageFormat,
+    image: Ref,
+    metadata: &NSDictionary<NSString, AnyObject>,
+    quality: f64,
+) -> io::Result<()> {
+    let (names, values) = metadata.to_vecs();
+    let mut pairs: Vec<(Ref, Retained<AnyObject>)> = names
+        .iter()
+        .map(|name| cf(&**name))
+        .zip(values)
+        .collect();
+    if format != ImageFormat::Png {
+        let quality_key = unsafe { kCGImageDestinationLossyCompressionQuality };
+        pairs.retain(|(name, _)| *key(*name) != *key(quality_key));
+        pairs.push((quality_key, number(quality.clamp(0., 1.))));
+    }
+    let properties = dict(&pairs);
+    let kind = NSString::from_str(format.uti());
+    let out = Owned::new(unsafe {
+        CGImageDestinationCreateWithURL(cf(&*url(dest)), cf(&*kind), 1, std::ptr::null())
+    })
+    .ok_or_else(|| unreadable(dest))?;
+    unsafe { CGImageDestinationAddImage(out.0, image, cf(&*properties)) };
+    if unsafe { CGImageDestinationFinalize(out.0) } {
+        Ok(())
+    } else {
+        Err(unreadable(dest))
+    }
+}
+
+// MARK: Movies and sounds
+
+#[repr(C)]
+struct SampleBuffer {
+    _private: [u8; 0],
+}
+
+unsafe impl RefEncode for SampleBuffer {
+    const ENCODING_REF: Encoding =
+        Encoding::Pointer(&Encoding::Struct("opaqueCMSampleBuffer", &[]));
+}
+
+#[link(name = "CoreMedia", kind = "framework")]
+unsafe extern "C" {
+    fn CMTimeGetSeconds(time: Time) -> f64;
+    fn CMSampleBufferGetPresentationTimeStamp(buffer: *mut SampleBuffer) -> Time;
+}
+
+#[link(name = "CoreVideo", kind = "framework")]
+unsafe extern "C" {
+    static kCVPixelBufferPixelFormatTypeKey: Ref;
+}
+
+#[link(name = "AVFoundation", kind = "framework")]
+unsafe extern "C" {
+    static AVMediaTypeVideo: &'static NSString;
+    static AVMediaTypeAudio: &'static NSString;
+    static AVFileTypeMPEG4: &'static NSString;
+    static AVFileTypeQuickTimeMovie: &'static NSString;
+    static AVFileTypeAppleM4A: &'static NSString;
+    static AVVideoCodecKey: &'static NSString;
+    static AVVideoCodecTypeH264: &'static NSString;
+    static AVVideoCodecTypeHEVC: &'static NSString;
+    static AVVideoWidthKey: &'static NSString;
+    static AVVideoHeightKey: &'static NSString;
+    static AVVideoCompressionPropertiesKey: &'static NSString;
+    static AVVideoAverageBitRateKey: &'static NSString;
+    static AVVideoMaxKeyFrameIntervalKey: &'static NSString;
+    static AVVideoExpectedSourceFrameRateKey: &'static NSString;
+    static AVFormatIDKey: &'static NSString;
+    static AVSampleRateKey: &'static NSString;
+    static AVNumberOfChannelsKey: &'static NSString;
+    static AVEncoderBitRateKey: &'static NSString;
+    static AVLinearPCMBitDepthKey: &'static NSString;
+    static AVLinearPCMIsFloatKey: &'static NSString;
+    static AVLinearPCMIsBigEndianKey: &'static NSString;
+    static AVLinearPCMIsNonInterleaved: &'static NSString;
+}
+
+unsafe extern "C" {
+    fn dispatch_queue_create(label: *const c_char, attributes: *const c_void) -> *mut c_void;
+}
+
+const PIXELS_420V: u32 = u32::from_be_bytes(*b"420v");
+const LINEAR_PCM: u32 = u32::from_be_bytes(*b"lpcm");
+const AAC: u32 = u32::from_be_bytes(*b"aac ");
+const WRITER_COMPLETED: isize = 2;
+const READER_FAILED: isize = 3;
+/// Room left for the container and the encoder's drift from its average.
+const HEADROOM: f64 = 0.96;
+/// Below this many bits per pixel per frame, a picture that may shrink does.
+const MIN_BITS_PER_PIXEL_H264: f64 = 0.05;
+const MIN_BITS_PER_PIXEL_HEVC: f64 = 0.03;
+const MIN_VIDEO_BITS: f64 = 50_000.;
+/// AAC bit rates, best first, each at a channel count and sample rate Apple's encoder takes it at.
+const AUDIO_STEPS: [(f64, i64, f64); 18] = [
+    (320_000., 2, 48_000.),
+    (256_000., 2, 48_000.),
+    (192_000., 2, 48_000.),
+    (160_000., 2, 48_000.),
+    (128_000., 2, 48_000.),
+    (112_000., 2, 48_000.),
+    (96_000., 2, 48_000.),
+    (80_000., 2, 48_000.),
+    (64_000., 2, 48_000.),
+    (56_000., 1, 44_100.),
+    (48_000., 1, 44_100.),
+    (40_000., 1, 44_100.),
+    (32_000., 1, 44_100.),
+    (28_000., 1, 24_000.),
+    (24_000., 1, 24_000.),
+    (20_000., 1, 24_000.),
+    (16_000., 1, 24_000.),
+    (12_000., 1, 16_000.),
+];
+
+/// The best step at most `wanted`, or the smallest there is.
+fn audio_step(wanted: f64) -> (f64, i64, f64) {
+    AUDIO_STEPS
+        .into_iter()
+        .find(|(bits, ..)| *bits <= wanted)
+        .unwrap_or(AUDIO_STEPS[AUDIO_STEPS.len() - 1])
+}
+
+fn ns(key: &NSString) -> Ref {
+    cf(key)
+}
+
+fn string_object(value: &NSString) -> Retained<AnyObject> {
+    Retained::into_super(Retained::into_super(value.copy()))
+}
+
+fn int(value: i64) -> Retained<AnyObject> {
+    object(NSNumber::new_i64(value))
+}
+
+fn flag(value: bool) -> Retained<AnyObject> {
+    object(NSNumber::new_bool(value))
+}
+
+fn dict_object(pairs: &[(Ref, Retained<AnyObject>)]) -> Retained<AnyObject> {
+    Retained::into_super(Retained::into_super(dict(pairs)))
+}
+
+fn first_track(asset: &AnyObject, kind: &NSString) -> Option<Retained<AnyObject>> {
+    let tracks: Retained<NSArray<AnyObject>> = unsafe { msg_send![asset, tracksWithMediaType: kind] };
+    tracks.firstObject()
+}
+
+struct Source {
+    asset: Retained<AnyObject>,
+    seconds: f64,
+    video: Option<Retained<AnyObject>>,
+    audio: Option<Retained<AnyObject>>,
+    natural: (f64, f64),
+    transform: Affine,
+    frame_rate: f64,
+    data_rate: f64,
+}
+
+impl Source {
+    fn open(item: &Path) -> io::Result<Source> {
+        let class = AnyClass::get(c"AVURLAsset").ok_or_else(|| unreadable(item))?;
+        let asset: Option<Retained<AnyObject>> = unsafe {
+            msg_send![class, URLAssetWithURL: &*url(item), options: std::ptr::null::<AnyObject>()]
+        };
+        let asset = asset.ok_or_else(|| unreadable(item))?;
+        let seconds = unsafe { CMTimeGetSeconds(msg_send![&asset, duration]) };
+        if !seconds.is_finite() || seconds <= 0. {
+            return Err(unreadable(item));
+        }
+        let video = first_track(&asset, unsafe { AVMediaTypeVideo });
+        let audio = first_track(&asset, unsafe { AVMediaTypeAudio });
+        if video.is_none() && audio.is_none() {
+            return Err(unreadable(item));
+        }
+        let (mut natural, mut transform, mut frame_rate, mut data_rate) = (
+            (0., 0.),
+            Affine {
+                a: 1.,
+                b: 0.,
+                c: 0.,
+                d: 1.,
+                tx: 0.,
+                ty: 0.,
+            },
+            0.,
+            0.,
+        );
+        if let Some(track) = &video {
+            let size: objc2_foundation::NSSize = unsafe { msg_send![track, naturalSize] };
+            natural = (size.width, size.height);
+            transform = unsafe { msg_send![track, preferredTransform] };
+            let rate: f32 = unsafe { msg_send![track, nominalFrameRate] };
+            let bits: f32 = unsafe { msg_send![track, estimatedDataRate] };
+            (frame_rate, data_rate) = (rate as f64, bits as f64);
+        }
+        Ok(Source {
+            asset,
+            seconds,
+            video,
+            audio,
+            natural,
+            transform,
+            frame_rate,
+            data_rate,
+        })
+    }
+}
+
+/// What one encoding pass writes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Plan {
+    /// Encoded width and height, before the track's transform turns them upright.
+    size: Option<(usize, usize)>,
+    frame_rate: Option<f64>,
+    video_bits: f64,
+    audio_bits: Option<f64>,
+}
+
+fn even(value: f64) -> usize {
+    ((value / 2.).round() as usize * 2).max(2)
+}
+
+fn scaled(natural: (f64, f64), shorter: f64) -> (usize, usize) {
+    let scale = (shorter / natural.0.min(natural.1)).min(1.);
+    (even(natural.0 * scale), even(natural.1 * scale))
+}
+
+fn plan(source: &Source, settings: &MediaSettings) -> Plan {
+    let picture = settings.format.has_picture() && source.video.is_some();
+    let sound = source.audio.is_some() && (settings.audio || !settings.format.has_picture());
+    let source_rate = if source.frame_rate > 0. {
+        source.frame_rate
+    } else {
+        30.
+    };
+    let frame_rate = settings
+        .frame_rate
+        .map(f64::from)
+        .filter(|rate| *rate < source_rate - 0.5);
+    let rate = frame_rate.unwrap_or(source_rate);
+    let source_shorter = source.natural.0.min(source.natural.1);
+    let mut shorter = settings
+        .resolution
+        .map_or(source_shorter, |limit| (limit as f64).min(source_shorter));
+    let pixels = |shorter: f64| {
+        let (w, h) = scaled(source.natural, shorter);
+        (w * h) as f64
+    };
+    let hevc_share = if settings.format.hevc() { 0.6 } else { 1. };
+    let Some(target) = settings.target_bytes else {
+        let mut video_bits = settings.quality.bits_per_pixel() * hevc_share * pixels(shorter) * rate;
+        if source.data_rate > 0. {
+            // A copy never needs much more than what the source spent on the same pixels.
+            let share = pixels(shorter) / (source.natural.0 * source.natural.1).max(1.);
+            video_bits = video_bits.min(source.data_rate * share * 1.5 / hevc_share.max(0.6));
+        }
+        return Plan {
+            size: picture.then(|| scaled(source.natural, shorter)),
+            frame_rate,
+            video_bits: video_bits.max(MIN_VIDEO_BITS),
+            audio_bits: sound.then(|| settings.quality.audio_bits()),
+        };
+    };
+    let budget = target as f64 * 8. * HEADROOM / source.seconds;
+    // A limit is a ceiling: room to spare never makes a file bigger than High would.
+    let best = plan(
+        source,
+        &MediaSettings {
+            quality: MediaQuality::High,
+            target_bytes: None,
+            ..*settings
+        },
+    );
+    if !picture {
+        return Plan {
+            size: None,
+            frame_rate: None,
+            video_bits: 0.,
+            audio_bits: sound.then(|| budget.min(best.audio_bits.unwrap_or(budget))),
+        };
+    }
+    let audio_bits = sound.then(|| match budget {
+        b if b < 400_000. => 48_000.,
+        b if b < 1_500_000. => 96_000.,
+        _ => 128_000.,
+    });
+    let video_bits = (budget - audio_bits.unwrap_or(0.))
+        .max(MIN_VIDEO_BITS)
+        .min(best.video_bits);
+    if settings.resolution.is_none() {
+        // Same as source, unless the budget would smear it: then fewer, sharper pixels.
+        let floor = if settings.format.hevc() {
+            MIN_BITS_PER_PIXEL_HEVC
+        } else {
+            MIN_BITS_PER_PIXEL_H264
+        };
+        for (step, _) in RESOLUTIONS {
+            if video_bits / (pixels(shorter) * rate) >= floor {
+                break;
+            }
+            if (step as f64) < shorter {
+                shorter = step as f64;
+            }
+        }
+    }
+    Plan {
+        size: Some(scaled(source.natural, shorter)),
+        frame_rate,
+        video_bits,
+        audio_bits,
+    }
+}
+
+fn convert_timed(
+    item: &Path,
+    settings: &MediaSettings,
+    staged: &Path,
+    progress: &dyn Fn(f64) -> bool,
+) -> io::Result<()> {
+    let source = Source::open(item)?;
+    if !settings.format.has_picture() && source.audio.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("\u{201c}{}\u{201d} has no sound.", name_of(item)),
+        ));
+    }
+    let mut plan = plan(&source, settings);
+    // An encoder only keeps to an average; a pass that overshoots goes again with less.
+    const PASSES: usize = 3;
+    for _ in 0..PASSES {
+        let _ = std::fs::remove_file(staged);
+        encode(&source, settings.format, &plan, staged, progress)?;
+        let Some(target) = settings.target_bytes else {
+            return Ok(());
+        };
+        let size = std::fs::metadata(staged)?.len();
+        if size <= target {
+            return Ok(());
+        }
+        let shrink = target as f64 / size as f64 * 0.97;
+        match (plan.size, plan.audio_bits) {
+            (Some(_), _) => {
+                if plan.video_bits <= MIN_VIDEO_BITS {
+                    break;
+                }
+                plan.video_bits = (plan.video_bits * shrink).max(MIN_VIDEO_BITS);
+            }
+            (None, Some(audio)) => {
+                let used = audio_step(audio).0;
+                if used <= AUDIO_STEPS[AUDIO_STEPS.len() - 1].0 {
+                    break;
+                }
+                plan.audio_bits = Some((used * shrink).min(used - 1.));
+            }
+            (None, None) => break,
+        }
+    }
+    Err(too_small(item, settings.target_bytes.unwrap_or_default()))
+}
+
+fn file_type(format: MediaFormat) -> &'static NSString {
+    unsafe {
+        match format {
+            MediaFormat::MovHevc => AVFileTypeQuickTimeMovie,
+            MediaFormat::M4a => AVFileTypeAppleM4A,
+            _ => AVFileTypeMPEG4,
+        }
+    }
+}
+
+fn nserror(error: *mut NSError) -> Option<io::Error> {
+    unsafe { error.as_ref() }.map(|err| io_error(err.retain()))
+}
+
+fn failure(object: &AnyObject, item: &Path) -> io::Error {
+    let error: Option<Retained<NSError>> = unsafe { msg_send![object, error] };
+    error.map_or_else(|| unreadable(item), io_error)
+}
+
+fn audio_settings(
+    bits: f64,
+    channels: i64,
+    rate: f64,
+) -> Retained<NSDictionary<NSString, AnyObject>> {
+    unsafe {
+        dict(&[
+            (ns(AVFormatIDKey), int(AAC as i64)),
+            (ns(AVSampleRateKey), number(rate)),
+            (ns(AVNumberOfChannelsKey), int(channels)),
+            (ns(AVEncoderBitRateKey), int(bits as i64)),
+        ])
+    }
+}
+
+struct Pump {
+    stop: AtomicBool,
+    failed: AtomicBool,
+    /// Seconds reached, as `f64` bits.
+    reached: AtomicU64,
+}
+
+struct Lane {
+    output: Retained<AnyObject>,
+    input: Retained<AnyObject>,
+    leads: bool,
+}
+
+fn encode(
+    source: &Source,
+    format: MediaFormat,
+    plan: &Plan,
+    staged: &Path,
+    progress: &dyn Fn(f64) -> bool,
+) -> io::Result<()> {
+    let item = staged;
+    let (Some(readers), Some(writers), Some(outputs), Some(inputs)) = (
+        AnyClass::get(c"AVAssetReader"),
+        AnyClass::get(c"AVAssetWriter"),
+        AnyClass::get(c"AVAssetReaderTrackOutput"),
+        AnyClass::get(c"AVAssetWriterInput"),
+    ) else {
+        return Err(unreadable(item));
+    };
+    let mut error: *mut NSError = std::ptr::null_mut();
+    let reader: Option<Retained<AnyObject>> =
+        unsafe { msg_send![readers, assetReaderWithAsset: &*source.asset, error: &mut error] };
+    let reader = reader.ok_or_else(|| nserror(error).unwrap_or_else(|| unreadable(item)))?;
+    let mut error: *mut NSError = std::ptr::null_mut();
+    let writer: Option<Retained<AnyObject>> = unsafe {
+        msg_send![writers, assetWriterWithURL: &*url(staged), fileType: file_type(format), error: &mut error]
+    };
+    let writer = writer.ok_or_else(|| nserror(error).unwrap_or_else(|| unreadable(item)))?;
+    if format != MediaFormat::MovHevc {
+        let _: () = unsafe { msg_send![&writer, setShouldOptimizeForNetworkUse: true] };
+    }
+
+    let mut lanes = Vec::new();
+    if let (Some((width, height)), Some(track)) = (plan.size, &source.video) {
+        let read = dict(&[(unsafe { kCVPixelBufferPixelFormatTypeKey }, int(PIXELS_420V as i64))]);
+        let rate = plan.frame_rate.unwrap_or(if source.frame_rate > 0. {
+            source.frame_rate
+        } else {
+            30.
+        });
+        let compression = unsafe {
+            dict_object(&[
+                (ns(AVVideoAverageBitRateKey), int(plan.video_bits as i64)),
+                (ns(AVVideoMaxKeyFrameIntervalKey), int((rate * 2.).round() as i64)),
+                (ns(AVVideoExpectedSourceFrameRateKey), int(rate.round() as i64)),
+            ])
+        };
+        let codec = unsafe {
+            if format.hevc() {
+                AVVideoCodecTypeHEVC
+            } else {
+                AVVideoCodecTypeH264
+            }
+        };
+        let write = unsafe {
+            dict(&[
+                (ns(AVVideoCodecKey), string_object(codec)),
+                (ns(AVVideoWidthKey), int(width as i64)),
+                (ns(AVVideoHeightKey), int(height as i64)),
+                (ns(AVVideoCompressionPropertiesKey), compression),
+            ])
+        };
+        let output: Retained<AnyObject> = unsafe {
+            msg_send![outputs, assetReaderTrackOutputWithTrack: &**track, outputSettings: &*read]
+        };
+        let _: () = unsafe { msg_send![&output, setAlwaysCopiesSampleData: false] };
+        let input: Retained<AnyObject> = unsafe {
+            msg_send![inputs, assetWriterInputWithMediaType: AVMediaTypeVideo, outputSettings: &*write]
+        };
+        // The source's turn, its offsets scaled with the picture.
+        let scale = width as f64 / source.natural.0.max(1.);
+        let turn = Affine {
+            tx: source.transform.tx * scale,
+            ty: source.transform.ty * scale,
+            ..source.transform
+        };
+        let _: () = unsafe { msg_send![&input, setTransform: turn] };
+        lanes.push(Lane {
+            output,
+            input,
+            leads: true,
+        });
+    }
+    if let (Some(bits), Some(track)) = (plan.audio_bits, &source.audio) {
+        let (bits, channels, rate) = audio_step(bits);
+        let write = audio_settings(bits, channels, rate);
+        let read = unsafe {
+            dict(&[
+                (ns(AVFormatIDKey), int(LINEAR_PCM as i64)),
+                (ns(AVSampleRateKey), number(rate)),
+                (ns(AVNumberOfChannelsKey), int(channels)),
+                (ns(AVLinearPCMBitDepthKey), int(16)),
+                (ns(AVLinearPCMIsFloatKey), flag(false)),
+                (ns(AVLinearPCMIsBigEndianKey), flag(false)),
+                (ns(AVLinearPCMIsNonInterleaved), flag(false)),
+            ])
+        };
+        let output: Retained<AnyObject> = unsafe {
+            msg_send![outputs, assetReaderTrackOutputWithTrack: &**track, outputSettings: &*read]
+        };
+        let _: () = unsafe { msg_send![&output, setAlwaysCopiesSampleData: false] };
+        let input: Retained<AnyObject> = unsafe {
+            msg_send![inputs, assetWriterInputWithMediaType: AVMediaTypeAudio, outputSettings: &*write]
+        };
+        let leads = lanes.is_empty();
+        lanes.push(Lane {
+            output,
+            input,
+            leads,
+        });
+    }
+    if lanes.is_empty() {
+        return Err(unreadable(item));
+    }
+    for lane in &lanes {
+        let _: () = unsafe { msg_send![&lane.input, setExpectsMediaDataInRealTime: false] };
+        let can_read: Bool = unsafe { msg_send![&reader, canAddOutput: &*lane.output] };
+        let can_write: Bool = unsafe { msg_send![&writer, canAddInput: &*lane.input] };
+        if !can_read.as_bool() || !can_write.as_bool() {
+            return Err(unreadable(item));
+        }
+        let _: () = unsafe { msg_send![&reader, addOutput: &*lane.output] };
+        let _: () = unsafe { msg_send![&writer, addInput: &*lane.input] };
+    }
+    let started: Bool = unsafe { msg_send![&writer, startWriting] };
+    if !started.as_bool() {
+        return Err(failure(&writer, item));
+    }
+    let reading: Bool = unsafe { msg_send![&reader, startReading] };
+    if !reading.as_bool() {
+        let _: () = unsafe { msg_send![&writer, cancelWriting] };
+        return Err(failure(&reader, item));
+    }
+    let zero = Time {
+        value: 0,
+        scale: 1,
+        flags: 1,
+        epoch: 0,
+    };
+    let _: () = unsafe { msg_send![&writer, startSessionAtSourceTime: zero] };
+
+    let pump = Arc::new(Pump {
+        stop: AtomicBool::new(false),
+        failed: AtomicBool::new(false),
+        reached: AtomicU64::new(0f64.to_bits()),
+    });
+    let (ended, wait) = mpsc::channel::<()>();
+    let mut blocks = Vec::new();
+    for (at, lane) in lanes.iter().enumerate() {
+        let label = format!("finder-fs.convert-media.{at}\0");
+        let queue = unsafe {
+            Retained::from_raw(dispatch_queue_create(
+                CStr::from_bytes_with_nul(label.as_bytes())
+                    .map_or(std::ptr::null(), CStr::as_ptr),
+                std::ptr::null(),
+            ) as *mut AnyObject)
+        }
+        .ok_or_else(|| unreadable(item))?;
+        let (output, input) = (lane.output.clone(), lane.input.clone());
+        let (pump, ended) = (pump.clone(), ended.clone());
+        let leads = lane.leads;
+        let step = plan.frame_rate.map(|rate| 1. / rate);
+        let next = Cell::new(f64::NEG_INFINITY);
+        let done = Cell::new(false);
+        let block = RcBlock::new(move || {
+            let finish = || {
+                if !done.replace(true) {
+                    let _: () = unsafe { msg_send![&input, markAsFinished] };
+                    let _ = ended.send(());
+                }
+            };
+            if done.get() {
+                return;
+            }
+            loop {
+                let ready: Bool = unsafe { msg_send![&input, isReadyForMoreMediaData] };
+                if !ready.as_bool() {
+                    return;
+                }
+                if pump.stop.load(Ordering::Relaxed) || pump.failed.load(Ordering::Relaxed) {
+                    return finish();
+                }
+                let sample: *mut SampleBuffer = unsafe { msg_send![&output, copyNextSampleBuffer] };
+                if sample.is_null() {
+                    return finish();
+                }
+                let at = unsafe { CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample)) };
+                // Fewer frames: each kept one stands until the next slot.
+                let keep = match step {
+                    Some(step) if at.is_finite() => {
+                        if at + 1e-4 >= next.get() {
+                            next.set(if next.get().is_finite() {
+                                (next.get() + step).max(at - step / 2. + step)
+                            } else {
+                                at + step
+                            });
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    _ => true,
+                };
+                let appended = !keep || {
+                    let ok: Bool = unsafe { msg_send![&input, appendSampleBuffer: sample] };
+                    ok.as_bool()
+                };
+                unsafe { CFRelease(sample as Ref) };
+                if !appended {
+                    pump.failed.store(true, Ordering::Relaxed);
+                    return finish();
+                }
+                if leads && at.is_finite() {
+                    pump.reached.store(at.to_bits(), Ordering::Relaxed);
+                }
+            }
+        });
+        let _: () = unsafe {
+            msg_send![&lane.input, requestMediaDataWhenReadyOnQueue: &*queue, usingBlock: &*block]
+        };
+        blocks.push((queue, block));
+    }
+    drop(ended);
+    let mut left = lanes.len();
+    while left > 0 {
+        match wait.recv_timeout(Duration::from_millis(100)) {
+            Ok(()) => left -= 1,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        let reached = f64::from_bits(pump.reached.load(Ordering::Relaxed));
+        if !progress((reached / source.seconds).clamp(0., 1.)) {
+            pump.stop.store(true, Ordering::Relaxed);
+        }
+    }
+    let reader_status: isize = unsafe { msg_send![&reader, status] };
+    if pump.stop.load(Ordering::Relaxed)
+        || pump.failed.load(Ordering::Relaxed)
+        || reader_status == READER_FAILED
+    {
+        let _: () = unsafe { msg_send![&reader, cancelReading] };
+        let error = if pump.stop.load(Ordering::Relaxed) {
+            cancelled()
+        } else if reader_status == READER_FAILED {
+            failure(&reader, item)
+        } else {
+            failure(&writer, item)
+        };
+        let _: () = unsafe { msg_send![&writer, cancelWriting] };
+        return Err(error);
+    }
+    let (finished, wrote) = mpsc::channel();
+    let handler = RcBlock::new(move || {
+        let _ = finished.send(());
+    });
+    let _: () = unsafe { msg_send![&writer, finishWritingWithCompletionHandler: &*handler] };
+    let _ = wrote.recv();
+    drop(blocks);
+    let status: isize = unsafe { msg_send![&writer, status] };
+    if status != WRITER_COMPLETED {
+        return Err(failure(&writer, item));
+    }
+    progress(1.);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(natural: (f64, f64), seconds: f64, rate: f64) -> Source {
+        Source {
+            asset: unsafe { msg_send![objc2::class!(NSObject), new] },
+            seconds,
+            video: Some(unsafe { msg_send![objc2::class!(NSObject), new] }),
+            audio: Some(unsafe { msg_send![objc2::class!(NSObject), new] }),
+            natural,
+            transform: Affine {
+                a: 1.,
+                b: 0.,
+                c: 0.,
+                d: 1.,
+                tx: 0.,
+                ty: 0.,
+            },
+            frame_rate: rate,
+            data_rate: 0.,
+        }
+    }
+
+    fn settings(target: Option<u64>, resolution: Option<u32>) -> MediaSettings {
+        MediaSettings {
+            format: MediaFormat::Mp4H264,
+            resolution,
+            frame_rate: None,
+            quality: MediaQuality::Medium,
+            target_bytes: target,
+            audio: true,
+        }
+    }
+
+    #[test]
+    fn a_size_budget_splits_between_picture_and_sound() {
+        let source = source((1920., 1080.), 60., 30.);
+        let made = plan(&source, &settings(Some(30_000_000), None));
+        let total = made.video_bits + made.audio_bits.unwrap();
+        assert!((total - 30_000_000. * 8. * HEADROOM / 60.).abs() < 1.);
+        assert_eq!(made.size, Some((1920, 1080)));
+    }
+
+    #[test]
+    fn a_roomy_limit_stops_at_high_quality() {
+        let source = source((1920., 1080.), 10., 30.);
+        let roomy = plan(&source, &settings(Some(10_000_000_000), None));
+        let mut high = settings(None, None);
+        high.quality = MediaQuality::High;
+        assert_eq!(roomy.video_bits, plan(&source, &high).video_bits);
+        let mut sound = settings(Some(10_000_000_000), None);
+        sound.format = MediaFormat::M4a;
+        assert_eq!(plan(&source, &sound).audio_bits, Some(192_000.));
+    }
+
+    #[test]
+    fn a_tight_budget_shrinks_a_picture_left_at_source_size() {
+        let source = source((3840., 2160.), 120., 60.);
+        let made = plan(&source, &settings(Some(10_000_000), None));
+        let (w, h) = made.size.unwrap();
+        assert!(h < 2160 && w * 9 == h * 16, "{w}x{h}");
+        let chosen = plan(&source, &settings(Some(10_000_000), Some(1080)));
+        assert_eq!(chosen.size, Some((1920, 1080)));
+    }
+
+    #[test]
+    fn a_resolution_never_grows_a_picture_and_keeps_portrait() {
+        let source = source((720., 1280.), 10., 30.);
+        assert_eq!(plan(&source, &settings(None, Some(1080))).size, Some((720, 1280)));
+        assert_eq!(plan(&source, &settings(None, Some(480))).size, Some((480, 854)));
+    }
+
+    #[test]
+    fn frame_rates_only_drop() {
+        let source = source((1280., 720.), 10., 30.);
+        let mut wanted = settings(None, None);
+        wanted.frame_rate = Some(60);
+        assert_eq!(plan(&source, &wanted).frame_rate, None);
+        wanted.frame_rate = Some(24);
+        assert_eq!(plan(&source, &wanted).frame_rate, Some(24.));
+    }
+
+    #[test]
+    fn sizes_read_like_finder() {
+        assert_eq!(size_label(10_000_000), "10 MB");
+        assert_eq!(size_label(1_500_000), "1.5 MB");
+        assert_eq!(size_label(800_000), "800 KB");
+        assert_eq!(size_label(2_000_000_000), "2 GB");
+    }
+
+    /// End to end against real files, made and read back with ffmpeg; skipped where it is missing.
+    mod files {
+        use std::process::Command;
+
+        use super::*;
+
+        fn tool(name: &str) -> Option<PathBuf> {
+            ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
+                .iter()
+                .map(|dir| Path::new(dir).join(name))
+                .find(|path| path.exists())
+        }
+
+        fn folder(name: &str) -> PathBuf {
+            let dir = std::env::temp_dir().join(format!(
+                "finder-fs-media-{name}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        fn ffmpeg(args: &[&str]) -> bool {
+            let Some(ffmpeg) = tool("ffmpeg") else {
+                eprintln!("no ffmpeg: skipped");
+                return false;
+            };
+            let ran = Command::new(ffmpeg)
+                .args(["-v", "error", "-y"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(ran.success(), "ffmpeg {args:?}");
+            true
+        }
+
+        /// `stream` fields of the first stream of `kind` ("v" or "a").
+        fn probe(path: &Path, kind: &str, fields: &str) -> Vec<String> {
+            let out = Command::new(tool("ffprobe").unwrap())
+                .args(["-v", "error", "-select_streams", &format!("{kind}:0")])
+                .args(["-show_entries", &format!("stream={fields}")])
+                .args(["-of", "default=nw=1:nk=1"])
+                .arg(path)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+
+        fn frames(path: &Path) -> u64 {
+            let out = Command::new(tool("ffprobe").unwrap())
+                .args(["-v", "error", "-select_streams", "v:0", "-count_packets"])
+                .args(["-show_entries", "stream=nb_read_packets", "-of", "csv=p=0"])
+                .arg(path)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+        }
+
+        fn movie(dir: &Path, name: &str, extra: &[&str]) -> Option<PathBuf> {
+            let path = dir.join(name);
+            let mut args = vec![
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=1920x1080:rate=30:duration=8",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=8",
+                "-c:v",
+                "libx264",
+                "-b:v",
+                "16M",
+                "-c:a",
+                "aac",
+                "-shortest",
+            ];
+            args.extend_from_slice(extra);
+            args.push(path.to_str().unwrap());
+            ffmpeg(&args).then_some(path)
+        }
+
+        fn wanted(format: MediaFormat) -> MediaSettings {
+            MediaSettings {
+                format,
+                resolution: None,
+                frame_rate: None,
+                quality: MediaQuality::Medium,
+                target_bytes: None,
+                audio: true,
+            }
+        }
+
+        #[test]
+        fn a_movie_fits_the_size_asked_for() {
+            let dir = folder("size");
+            let Some(source) = movie(&dir, "clip.mp4", &[]) else {
+                return;
+            };
+            let before = std::fs::metadata(&source).unwrap().len();
+            let target = 2_000_000;
+            let settings = MediaSettings {
+                target_bytes: Some(target),
+                ..wanted(MediaFormat::Mp4H264)
+            };
+            let heard = Cell::new(0.);
+            let made = convert_media(&source, &settings, &|done| {
+                heard.set(done);
+                true
+            })
+            .unwrap();
+            let after = std::fs::metadata(&made).unwrap().len();
+            eprintln!("{before} -> {after} bytes");
+            assert_eq!(made.file_name().unwrap(), "clip 2 MB.mp4");
+            assert!(after <= target, "{after} > {target}");
+            assert!(after >= target * 3 / 4, "{after} wastes the budget");
+            assert_eq!(probe(&made, "v", "codec_name"), ["h264"]);
+            assert_eq!(probe(&made, "a", "codec_name"), ["aac"]);
+            assert_eq!(heard.get(), 1.);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn a_movie_takes_resolution_frame_rate_and_codec() {
+            let dir = folder("shape");
+            let Some(source) = movie(&dir, "clip.mov", &[]) else {
+                return;
+            };
+            let settings = MediaSettings {
+                resolution: Some(720),
+                frame_rate: Some(15),
+                audio: false,
+                ..wanted(MediaFormat::MovHevc)
+            };
+            let made = convert_media(&source, &settings, &|_| true).unwrap();
+            assert_eq!(made.file_name().unwrap(), "clip 720p.mov");
+            assert_eq!(
+                probe(&made, "v", "codec_name,width,height"),
+                ["hevc", "1280", "720"]
+            );
+            assert!(probe(&made, "a", "codec_name").is_empty());
+            let kept = frames(&made);
+            assert!((119..=121).contains(&kept), "{kept} frames for 8 s at 15 fps");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn a_turned_movie_stays_turned() {
+            let dir = folder("turned");
+            let Some(flat) = movie(&dir, "flat.mp4", &[]) else {
+                return;
+            };
+            let source = dir.join("phone.mp4");
+            ffmpeg(&[
+                "-display_rotation:v:0",
+                "90",
+                "-i",
+                flat.to_str().unwrap(),
+                "-c",
+                "copy",
+                source.to_str().unwrap(),
+            ]);
+            let settings = MediaSettings {
+                resolution: Some(480),
+                ..wanted(MediaFormat::Mp4H264)
+            };
+            let made = convert_media(&source, &settings, &|_| true).unwrap();
+            assert_eq!(probe(&made, "v", "width,height"), ["854", "480"]);
+            let turn = Command::new(tool("ffprobe").unwrap())
+                .args(["-v", "error", "-select_streams", "v:0"])
+                .args(["-show_entries", "stream_side_data=rotation", "-of", "csv=p=0"])
+                .arg(&made)
+                .output()
+                .unwrap();
+            let turn = String::from_utf8_lossy(&turn.stdout);
+            assert!(turn.trim().trim_matches(',').parse::<i32>().unwrap().abs() == 90, "{turn}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn a_movie_gives_up_its_sound_at_a_size() {
+            let dir = folder("sound");
+            let Some(source) = movie(&dir, "clip.mp4", &[]) else {
+                return;
+            };
+            let settings = MediaSettings {
+                target_bytes: Some(60_000),
+                ..wanted(MediaFormat::M4a)
+            };
+            let made = convert_media(&source, &settings, &|_| true).unwrap();
+            let size = std::fs::metadata(&made).unwrap().len();
+            assert_eq!(made.extension().unwrap(), "m4a");
+            assert!(size <= 60_000, "{size}");
+            assert!(probe(&made, "v", "codec_name").is_empty());
+            assert_eq!(probe(&made, "a", "codec_name"), ["aac"]);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn a_stop_leaves_nothing_behind() {
+            let dir = folder("stop");
+            let Some(source) = movie(&dir, "clip.mp4", &[]) else {
+                return;
+            };
+            let made = convert_media(&source, &wanted(MediaFormat::Mp4Hevc), &|done| done < 0.3);
+            assert_eq!(made.unwrap_err().kind(), io::ErrorKind::Interrupted);
+            let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+            assert_eq!(left.len(), 1, "{left:?}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn a_picture_fits_the_size_asked_for() {
+            let dir = folder("picture");
+            let source = dir.join("noise.png");
+            if !ffmpeg(&[
+                "-f",
+                "lavfi",
+                "-i",
+                "nullsrc=s=4000x3000,geq=random(1)*255:128:128",
+                "-frames:v",
+                "1",
+                source.to_str().unwrap(),
+            ]) {
+                return;
+            }
+            for format in MediaFormat::PICTURE {
+                let settings = MediaSettings {
+                    target_bytes: Some(500_000),
+                    ..wanted(format)
+                };
+                let made = convert_media(&source, &settings, &|_| true).unwrap();
+                let size = std::fs::metadata(&made).unwrap().len();
+                eprintln!("{format:?}: {size} bytes");
+                assert!(size <= 500_000, "{format:?} {size}");
+                assert!(size >= 250_000, "{format:?} {size} wastes the budget");
+                let shrunk = MediaSettings {
+                    resolution: Some(720),
+                    ..wanted(format)
+                };
+                let made = convert_media(&source, &shrunk, &|_| true).unwrap();
+                let read = Picture::open(&made).unwrap();
+                assert_eq!((read.width, read.height), (960, 720), "{format:?}");
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}

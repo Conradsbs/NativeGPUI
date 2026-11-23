@@ -270,6 +270,25 @@ impl Transfer {
         !self.shared.halted()
     }
 
+    /// For work measured by the clock rather than by bytes moved: `done` of `total` since `started`.
+    pub(crate) fn measure(&self, done: u64, total: u64, started: std::time::Instant) {
+        let counts = &self.shared.counts;
+        counts.bytes_done.store(done.min(total), Ordering::Relaxed);
+        counts.bytes_total.store(total, Ordering::Relaxed);
+        let secs = started.elapsed().as_secs_f64();
+        let mut status = self.shared.status.lock();
+        if secs >= 2. && done > 0 {
+            status.bytes_per_sec = done as f64 / secs;
+            status.eta = Some(Duration::from_secs_f64(
+                total.saturating_sub(done) as f64 / status.bytes_per_sec,
+            ));
+        }
+    }
+
+    pub(crate) fn halted(&self) -> bool {
+        self.shared.halted()
+    }
+
     pub(crate) fn step_done(&self) {
         self.shared
             .counts

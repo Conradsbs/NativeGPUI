@@ -26,6 +26,7 @@ pub(crate) enum QuickAct {
     #[cfg(feature = "private-api")]
     Markup,
     Trim,
+    ConvertMedia,
     CreatePdf,
     ConvertImage,
     RemoveBackground,
@@ -40,6 +41,7 @@ impl QuickAct {
             #[cfg(feature = "private-api")]
             QuickAct::Markup => "Markup",
             QuickAct::Trim => "Trim",
+            QuickAct::ConvertMedia => "Convert Media",
             QuickAct::CreatePdf => "Create PDF",
             QuickAct::ConvertImage => "Convert Image",
             QuickAct::RemoveBackground => "Remove Background",
@@ -54,6 +56,7 @@ impl QuickAct {
             #[cfg(feature = "private-api")]
             QuickAct::Markup => "pencil.tip.crop.circle",
             QuickAct::Trim => "scissors",
+            QuickAct::ConvertMedia => "arrow.triangle.2.circlepath",
             QuickAct::CreatePdf => "doc.richtext",
             QuickAct::ConvertImage => "photo.on.rectangle.angled",
             QuickAct::RemoveBackground => "person.and.background.dotted",
@@ -75,6 +78,14 @@ pub(crate) fn offered(faces: &[Face]) -> Vec<QuickAct> {
     if all(|face| matches!(face, Face::Image | Face::Movie)) {
         acts.push(QuickAct::RotateLeft);
     }
+    let media = crate::convert_media::MediaKind::of(faces);
+    // Up front for movies and sounds, where it is the main thing to do; after Finder's own for pictures.
+    if matches!(
+        media,
+        Some(crate::convert_media::MediaKind::Movie | crate::convert_media::MediaKind::Sound)
+    ) {
+        acts.push(QuickAct::ConvertMedia);
+    }
     #[cfg(feature = "private-api")]
     if let [Face::Image | Face::Pdf] = faces {
         acts.push(QuickAct::Markup);
@@ -90,6 +101,9 @@ pub(crate) fn offered(faces: &[Face]) -> Vec<QuickAct> {
     if all(|face| face == Face::Image) {
         acts.push(QuickAct::ConvertImage);
         acts.push(QuickAct::RemoveBackground);
+    }
+    if media == Some(crate::convert_media::MediaKind::Picture) {
+        acts.push(QuickAct::ConvertMedia);
     }
     acts
 }
@@ -131,6 +145,7 @@ impl FinderDemo {
             QuickAct::Customize => return cx.open_url(EXTENSIONS),
             _ if items.is_empty() => return,
             QuickAct::ConvertImage => return self.ask_convert(items, cx),
+            QuickAct::ConvertMedia => return self.ask_convert_media(items, cx),
             QuickAct::Trim => return crate::trim::trim(items.swap_remove(0), cx),
             #[cfg(feature = "private-api")]
             QuickAct::Markup => return self.markup(items.swap_remove(0), cx),

@@ -4,6 +4,7 @@ mod app;
 mod art;
 mod chrome;
 mod clipboard_window;
+mod convert_media;
 mod custom;
 mod customize;
 mod data;

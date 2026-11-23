@@ -25,7 +25,11 @@ mod quick;
 mod temp;
 pub mod transfer;
 
-pub use quick::{ImageFormat, ImageSize, Quick};
+pub use quick::{
+    FRAME_RATES, ImageFormat, ImageSize, MediaFormat, MediaQuality, MediaSettings, Quick,
+    RESOLUTIONS, size_label,
+};
+pub(crate) use quick::convert_media;
 pub use temp::{Cleaned, clean_temps};
 
 use temp::{clean_in, drop_slot, replace_slot, staging_path, trash_slot};

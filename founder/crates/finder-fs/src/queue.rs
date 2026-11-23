@@ -5,11 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
+use std::time::Instant;
 
 use parking_lot::Mutex;
 
 use crate::ops::transfer::{End, Failure, Kind, OnError, Progress, Transfer};
-use crate::ops::{self, Carried, Conflict, Done, Op, Unfinished};
+use crate::ops::{self, Carried, Conflict, Done, MediaSettings, Op, Quick, Unfinished};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct JobId(u64);
@@ -110,6 +111,9 @@ impl Queue {
 }
 
 fn run(id: JobId, op: Op, conflict: Conflict, transfer: &Transfer) -> Event {
+    if let Op::Quick(Quick::ConvertMedia { items, settings }) = op {
+        return convert_media(id, items, settings, transfer);
+    }
     let mut op = match ops::carry(op, conflict, OnError::Continue, transfer) {
         Ok(carried) => return Event::Carried(id, carried),
         Err(op) => op,
@@ -188,6 +192,59 @@ fn run(id: JobId, op: Op, conflict: Conflict, transfer: &Transfer) -> Event {
             left: Some(with_items(&op, left)),
         },
     )
+}
+
+/// Item by item, its progress counted in source bytes so the window can tell time left.
+fn convert_media(id: JobId, items: Vec<PathBuf>, settings: MediaSettings, transfer: &Transfer) -> Event {
+    transfer.begin_steps(items.len() as u64);
+    let sizes: Vec<u64> = items
+        .iter()
+        .map(|item| std::fs::metadata(item).map_or(1, |meta| meta.len().max(1)))
+        .collect();
+    let total: u64 = sizes.iter().sum();
+    let started = Instant::now();
+    let mut before = 0;
+    let mut results = Vec::with_capacity(items.len());
+    for (at, item) in items.iter().enumerate() {
+        let undo = || (!results.is_empty()).then(|| Op::DeleteImmediately(results.clone()));
+        if !transfer.next_step() {
+            return Event::Cancelled {
+                job: id,
+                done: Done { results: results.clone(), undo: undo() },
+            };
+        }
+        let size = sizes[at];
+        let heard = |fraction: f64| {
+            transfer.measure(before + (size as f64 * fraction) as u64, total, started);
+            !transfer.halted()
+        };
+        match ops::convert_media(item, &settings, &heard) {
+            Ok(dest) => {
+                results.push(dest);
+                transfer.step_done();
+                before += size;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted && transfer.halted() => {
+                return Event::Cancelled {
+                    job: id,
+                    done: Done { results: results.clone(), undo: undo() },
+                };
+            }
+            Err(error) => {
+                return Event::Failed {
+                    job: id,
+                    done: Done { results: results.clone(), undo: undo() },
+                    error,
+                    left: Some(Op::Quick(Quick::ConvertMedia {
+                        items: items[at..].to_vec(),
+                        settings,
+                    })),
+                };
+            }
+        }
+    }
+    let undo = (!results.is_empty()).then(|| Op::DeleteImmediately(results.clone()));
+    Event::Finished(id, Ok(Done { results, undo }))
 }
 
 fn batch_done(results: Vec<PathBuf>, mut undos: Vec<Op>) -> Done {
