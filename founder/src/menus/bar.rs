@@ -647,6 +647,12 @@ fn cycle_windows(_: &CycleWindows, cx: &mut App) {
         .ok();
 }
 
+fn bind_toggle_hidden(cx: &mut App) {
+    let mapper = cx.keyboard_mapper().clone();
+    let chord = KeyBinding::load("cmd->", Box::new(ToggleHidden), None, true, None, &*mapper);
+    cx.bind_keys(chord.ok());
+}
+
 pub(crate) fn install(cx: &mut App) {
     cx.on_action(cycle_windows);
     cx.on_action(crate::clipboard_window::show);
@@ -677,8 +683,11 @@ pub(crate) fn install(cx: &mut App) {
     cx.on_action(|_: &ToggleHidden, cx| {
         cx.defer(|cx| crate::listing::set_hidden(!crate::listing::shows_hidden(), cx));
     });
-    // gpui folds Shift into the key of a punctuation chord: shift-period arrives as ">".
-    cx.bind_keys([KeyBinding::new("cmd->", ToggleHidden, None)]);
+    // gpui folds Shift into the key of a punctuation chord: shift-period arrives as ">" on a US
+    // layout but ":" on a German one, so the chord goes through the layout's key equivalents, as
+    // AppKit moves a menu's shortcut, and again whenever the layout changes.
+    bind_toggle_hidden(cx);
+    cx.on_keyboard_layout_change(bind_toggle_hidden).detach();
     // The shortcuts pressed most go to the window first, as gpui bindings:
     // through the menu bar, AppKit flashes the menu's title (a display flush
     // on its way back) and throttles a key held or pressed in quick

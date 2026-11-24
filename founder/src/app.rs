@@ -127,6 +127,8 @@ pub(crate) struct FinderDemo {
     pub(crate) pathname_bar_shown: bool,
     /// The pathname bar's path is being typed over, in its native field.
     pub(crate) path_edit: crate::chrome::pathname::PathEdit,
+    /// What the pathname field holds while it is typed over.
+    pub(crate) path_typed: String,
     pub(crate) crumb_drop: Option<usize>,
     pub(crate) status_bar_shown: bool,
     pub(crate) browse_view: usize,
@@ -332,6 +334,7 @@ impl FinderDemo {
             path_bar_shown: prefs::shows_path_bar(),
             pathname_bar_shown: prefs::shows_pathname_bar(),
             path_edit: crate::chrome::pathname::PathEdit::Off,
+            path_typed: String::new(),
             crumb_drop: None,
             status_bar_shown: prefs::shows_status_bar(),
             browse_view,

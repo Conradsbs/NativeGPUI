@@ -124,7 +124,10 @@ impl FinderDemo {
             // Typed over, it is a native field: borderless, which draws its
             // line at its top edge in a box sized for the bezel it lacks, so
             // it is placed by that line.
-            let field = native_text_field("ng.finder.pathname", text)
+            // The field shows what was typed: handed the folder's path on
+            // each draw, it would wipe every key whenever the window redraws.
+            let typed = self.path_typed.as_str();
+            let field = native_text_field("ng.finder.pathname", typed)
                 .stretch()
                 .borderless()
                 .font_size(font);
@@ -132,11 +135,11 @@ impl FinderDemo {
             // would take them back from whatever the user clicked next.
             let field = if self.path_edit == PathEdit::Starting {
                 self.path_edit = PathEdit::On;
-                field.editing(0..text.chars().count())
+                field.editing(0..typed.chars().count())
             } else {
                 field
             };
-            let (go, leave) = (this.clone(), this);
+            let (keep, go, leave) = (this.clone(), this.clone(), this);
             div()
                 .absolute()
                 .left(px(FIELD_LEAD))
@@ -144,6 +147,9 @@ impl FinderDemo {
                 .top(px(top))
                 .child(
                     field
+                        .on_change(move |text, _, cx| {
+                            keep.update(cx, |this, _| this.path_typed.clone_from(text)).ok();
+                        })
                         .on_submit(move |text, window, cx| {
                             go.update(cx, |this, cx| {
                                 this.end_pathname_edit(window, cx);
@@ -172,6 +178,7 @@ impl FinderDemo {
                     cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
                         this.path_edit = PathEdit::Starting;
+                        this.path_typed = this.pathname_text().to_owned();
                         cx.notify();
                     }),
                 )
