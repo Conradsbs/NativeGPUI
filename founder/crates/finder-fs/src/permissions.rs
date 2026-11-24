@@ -106,6 +106,48 @@ pub fn yours(path: &Path) -> Privilege {
     Privilege::of(can(libc::R_OK), can(libc::W_OK))
 }
 
+/// Whether the owner, group and everyone bits alone let this user list `path`. Unlike
+/// `access(2)`, the answer ignores macOS privacy protection, which refuses both alike.
+pub fn mode_lets_you_list(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    let me = unsafe { libc::getuid() };
+    if me == 0 {
+        return true;
+    }
+    let class = if meta.uid() == me {
+        Class::Owner
+    } else if in_group(meta.gid()) {
+        Class::Group
+    } else {
+        Class::Everyone
+    };
+    let wanted = if meta.is_dir() { 0o5 } else { 0o4 };
+    (meta.mode() >> class.shift()) & wanted == wanted
+}
+
+pub fn on_network_volume(path: &Path) -> bool {
+    let Ok(path) = crate::c_path(path) else {
+        return false;
+    };
+    let mut volume: libc::statfs = unsafe { std::mem::zeroed() };
+    let found = unsafe { libc::statfs(path.as_ptr(), &mut volume) } == 0;
+    found && volume.f_flags & libc::MNT_LOCAL as u32 == 0
+}
+
+fn in_group(gid: libc::gid_t) -> bool {
+    if unsafe { libc::getegid() } == gid {
+        return true;
+    }
+    let mut groups = [0 as libc::gid_t; 64];
+    let count = unsafe { libc::getgroups(groups.len() as c_int, groups.as_mut_ptr()) };
+    groups
+        .iter()
+        .take(usize::try_from(count).unwrap_or(0))
+        .any(|&g| g == gid)
+}
+
 pub fn mode(path: &Path) -> io::Result<u32> {
     Ok(std::fs::metadata(path)?.mode() & 0o7777)
 }
@@ -263,6 +305,19 @@ mod tests {
         assert_eq!(user_name(0), "system");
         assert_eq!(user_name(48_213), "uid 48213");
         assert_eq!(group_name(48_213), "gid 48213");
+    }
+
+    #[test]
+    fn the_mode_bits_decide_who_may_list_a_folder() {
+        let dir = std::env::temp_dir().join(format!("finder-fs-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(mode_lets_you_list(&dir));
+        set_mode(&dir, 0o300).unwrap();
+        let refused = mode_lets_you_list(&dir);
+        set_mode(&dir, 0o700).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        assert!(!refused);
+        assert!(!mode_lets_you_list(&dir));
     }
 
     #[test]

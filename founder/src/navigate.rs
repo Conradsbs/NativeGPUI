@@ -179,15 +179,75 @@ fn enclosing(id: &'static str) -> Option<(&'static str, SharedString)> {
     Some((parent_of(id)?, SharedString::from(id)))
 }
 
-fn refusal(id: &str, error: &std::io::Error) -> String {
-    use finder_fs::permissions::{Privilege, yours};
-    // macOS privacy protection refuses with EPERM where the mode alone would allow it.
-    let private = error.raw_os_error() == Some(1)
-        && !crate::remote::is_remote(id)
-        && matches!(
-            yours(Path::new(id)),
-            Privilege::ReadWrite | Privilege::ReadOnly
-        );
+/// A folder macOS privacy protection keeps from this app: the setting that lets it in.
+struct Shielded {
+    pane: &'static str,
+    detail: String,
+}
+
+const FILES_AND_FOLDERS: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders";
+const FULL_DISK_ACCESS: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles";
+
+fn app_name() -> String {
+    use objc2_foundation::{NSBundle, NSString};
+    NSBundle::mainBundle()
+        .objectForInfoDictionaryKey(&NSString::from_str("CFBundleName"))
+        .and_then(|value| value.downcast::<NSString>().ok())
+        .map(|value| value.to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "Found\u{2019}er".into())
+}
+
+/// macOS privacy protection refuses with EPERM where the mode alone would allow it, and
+/// `access(2)` refuses alike, so only the mode bits tell the two apart.
+fn shielded(id: &str, error: &std::io::Error) -> Option<Shielded> {
+    if error.raw_os_error() != Some(1)
+        || crate::remote::is_remote(id)
+        || !finder_fs::permissions::mode_lets_you_list(Path::new(id))
+    {
+        return None;
+    }
+    let app = app_name();
+    let files_and_folders = |item: &str| Shielded {
+        pane: FILES_AND_FOLDERS,
+        detail: format!(
+            "To allow it, open System Settings > Privacy & Security > Files & Folders, and turn on \u{201c}{item}\u{201d} under {app}. Turning on {app} under Full Disk Access also works."
+        ),
+    };
+    let path = Path::new(id);
+    let home = home();
+    let in_home = |name: &str| path.starts_with(home.join(name));
+    // `/Volumes/Macintosh HD` leads back to `/`: only another volume stays under `/Volumes`.
+    let other_volume = std::fs::canonicalize(path).is_ok_and(|real| real.starts_with("/Volumes"));
+    if other_volume {
+        let network = finder_fs::permissions::on_network_volume(path);
+        return Some(files_and_folders(if network {
+            "Network Volumes"
+        } else {
+            "Removable Volumes"
+        }));
+    }
+    for (folder, item) in [
+        ("Desktop", "Desktop Folder"),
+        ("Documents", "Documents Folder"),
+        ("Downloads", "Downloads Folder"),
+        ("Library/Mobile Documents", "iCloud Drive"),
+    ] {
+        if in_home(folder) {
+            return Some(files_and_folders(item));
+        }
+    }
+    Some(Shielded {
+        pane: FULL_DISK_ACCESS,
+        detail: format!(
+            "To allow it, open System Settings > Privacy & Security > Full Disk Access, and turn on {app}."
+        ),
+    })
+}
+
+fn folder_name(id: &str) -> String {
     let id = if crate::remote::is_remote(id) {
         crate::remote::title(id)
     } else {
@@ -196,13 +256,12 @@ fn refusal(id: &str, error: &std::io::Error) -> String {
     let name = Path::new(id)
         .file_name()
         .map_or_else(|| id.into(), |name| name.to_string_lossy());
-    let name = finder_fs::name::display(&name);
+    finder_fs::name::display(&name).into_owned()
+}
+
+fn refusal(id: &str, error: &std::io::Error) -> String {
+    let name = folder_name(id);
     match error.kind() {
-        std::io::ErrorKind::PermissionDenied if private => {
-            format!(
-                "The folder \u{201c}{name}\u{201d} can\u{2019}t be opened because Found\u{2019}er doesn\u{2019}t have permission to see its contents. To allow it, open System Settings > Privacy & Security, and turn on Found\u{2019}er under Files and Folders or Full Disk Access."
-            )
-        }
         std::io::ErrorKind::PermissionDenied => format!(
             "The folder \u{201c}{name}\u{201d} can\u{2019}t be opened because you don\u{2019}t have permission to see its contents."
         ),
@@ -215,6 +274,20 @@ fn refusal(id: &str, error: &std::io::Error) -> String {
 }
 
 impl FinderDemo {
+    fn refuse_folder(&self, id: &str, error: &std::io::Error, cx: &mut Context<Self>) {
+        match shielded(id, error) {
+            Some(shield) => {
+                let text = format!(
+                    "The folder \u{201c}{}\u{201d} can\u{2019}t be opened because {} doesn\u{2019}t have permission to see its contents.",
+                    folder_name(id),
+                    app_name()
+                );
+                self.refuse_with_settings(text, shield.detail, shield.pane, cx);
+            }
+            None => self.refuse(refusal(id, error), cx),
+        }
+    }
+
     pub(crate) fn here(&self) -> &'static str {
         self.history[self.at]
     }
@@ -510,7 +583,7 @@ impl FinderDemo {
         if self.headed_for() == Some(id) {
             self.arriving = None;
             self.folders.forget(id);
-            self.refuse(refusal(id, error), cx);
+            self.refuse_folder(id, error, cx);
             return;
         }
         if id != self.here() {
@@ -532,7 +605,7 @@ impl FinderDemo {
         self.vanished = Some(self.here());
         self.reveal_next = Some(SharedString::from(id));
         cx.notify();
-        self.refuse(refusal(id, error), cx);
+        self.refuse_folder(id, error, cx);
     }
 
     pub(crate) fn settle_vanished(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -606,7 +679,7 @@ impl FinderDemo {
     pub(crate) fn open(&mut self, line: &Line, window: &mut Window, cx: &mut Context<Self>) {
         if line.row.opens.is_some() && !line.row.readable {
             let denied = std::io::ErrorKind::PermissionDenied.into();
-            self.refuse(refusal(&line.key, &denied), cx);
+            self.refuse_folder(&line.key, &denied, cx);
         } else if let Some(id) = line.row.opens {
             self.go(id, window, cx);
         } else if crate::smart::is_saved(&line.key) {

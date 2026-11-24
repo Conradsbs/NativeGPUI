@@ -232,6 +232,31 @@ impl FinderDemo {
         .detach();
     }
 
+    /// A refusal macOS privacy protection caused: the default button opens the setting that lifts it.
+    pub(crate) fn refuse_with_settings(
+        &self,
+        text: String,
+        detail: String,
+        pane: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |_, cx| {
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            let alert = NSAlert::new(mtm);
+            alert.setAlertStyle(NSAlertStyle::Critical);
+            alert.setMessageText(&NSString::from_str(&text));
+            alert.setInformativeText(&NSString::from_str(&detail));
+            alert.addButtonWithTitle(&NSString::from_str("Open System Settings"));
+            alert.addButtonWithTitle(&NSString::from_str("OK"));
+            if alert.runModal() == objc2_app_kit::NSAlertFirstButtonReturn {
+                cx.update(|cx| cx.open_url(pane));
+            }
+        })
+        .detach();
+    }
+
     /// A typed `/` is stored as `:`, the byte Finder draws as a slash.
     pub(crate) fn rename(&mut self, key: &SharedString, name: &str, cx: &mut Context<Self>) {
         let Some((dir, old)) = split_key(key) else {
