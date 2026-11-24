@@ -506,6 +506,107 @@ pub fn estimate(facts: &MediaFacts, settings: &MediaSettings) -> Option<u64> {
     Some(settings.target_bytes.map_or(bytes, |target| bytes.min(target)))
 }
 
+/// Shorter sides a picture keeps below each quality level, for the one-slider choice.
+const STILL_SIDES: [(f64, u32); 3] = [(0.15, 720), (0.3, 1080), (0.5, 1440)];
+
+/// Everything from one quality level, 0 smallest to 1 best. A movie or sound gets a data rate on
+/// a log scale between its smallest sensible copy and its best; a movie spends it on the most
+/// pixels that stay sharp (as a size limit would), and low levels also thin the frames. No size
+/// is promised, so the copy is made in one pass and never fails for being too big. A picture
+/// trades quality first and pixels late.
+pub fn auto_settings(facts: &MediaFacts, format: MediaFormat, level: f64) -> MediaSettings {
+    let level = level.clamp(0., 1.);
+    let mut settings = MediaSettings {
+        format,
+        resolution: None,
+        frame_rate: None,
+        quality: level,
+        target_bytes: None,
+        audio: true,
+    };
+    if facts.is_still() || format.is_still() {
+        settings.resolution = STILL_SIDES
+            .iter()
+            .find(|(below, _)| level < *below)
+            .map(|(_, side)| *side)
+            .filter(|side| (*side as f64) < facts.shorter());
+        return settings;
+    }
+    let picture = format.has_picture() && facts.has_video;
+    let source_rate = if facts.frame_rate > 0. { facts.frame_rate } else { 30. };
+    let thinned = |rate: u32| (source_rate > rate as f64 + 1.5).then_some(rate);
+    let sides: Vec<Option<u32>> = std::iter::once(None)
+        .chain(
+            RESOLUTIONS
+                .iter()
+                .map(|(side, _)| *side)
+                .filter(|side| (*side as f64) < facts.natural.0.min(facts.natural.1) - 1.)
+                .map(Some),
+        )
+        .collect();
+    let rate_of = |settings: &MediaSettings| {
+        let bytes = estimate(facts, settings).unwrap_or(0) as f64;
+        bytes * 8. / facts.seconds.max(0.001)
+    };
+    let most = rate_of(&MediaSettings { quality: 1., ..settings });
+    let least = rate_of(&MediaSettings {
+        quality: 0.,
+        resolution: sides.last().copied().flatten(),
+        frame_rate: thinned(24),
+        ..settings
+    })
+    .min(most);
+    let wanted = least * (most / least.max(1.)).powf(level);
+    if !picture {
+        settings.quality = ((wanted - audio_bits(0.)) / (audio_bits(1.) - audio_bits(0.))).clamp(0., 1.);
+        return settings;
+    }
+    settings.frame_rate = match level {
+        l if l < 0.15 => thinned(24),
+        l if l < 0.5 => thinned(30),
+        _ => None,
+    };
+    let rate = settings.frame_rate.map_or(source_rate, f64::from);
+    let share = if format.hevc() { 0.6 } else { 1. };
+    let floor = if format.hevc() {
+        MIN_BITS_PER_PIXEL_HEVC
+    } else {
+        MIN_BITS_PER_PIXEL_H264
+    };
+    let sound = if facts.has_audio { 1. } else { 0. };
+    for side in &sides {
+        let shorter = side.map_or(facts.natural.0.min(facts.natural.1), f64::from);
+        let (w, h) = scaled(facts.natural, shorter);
+        let per_quality = share * (w * h) as f64 * rate;
+        // Picture and sound both follow quality: the one quality that spends `wanted` in all.
+        let quality = (wanted - bits_per_pixel(0.) * per_quality - sound * audio_bits(0.))
+            / (0.11 * per_quality + sound * (audio_bits(1.) - audio_bits(0.)));
+        let quality = quality.clamp(0., 1.);
+        settings.resolution = *side;
+        settings.quality = quality;
+        if bits_per_pixel(quality) * share >= floor {
+            break;
+        }
+    }
+    settings
+}
+
+/// Width and height the converted picture shows at; `None` when it has none.
+pub fn picture_size(facts: &MediaFacts, settings: &MediaSettings) -> Option<(u64, u64)> {
+    if !facts.has_video || !settings.format.has_picture() {
+        return None;
+    }
+    let upright = |(w, h): (usize, usize)| {
+        let turned = (facts.upright.0 > facts.upright.1) != (facts.natural.0 > facts.natural.1);
+        if turned { (h as u64, w as u64) } else { (w as u64, h as u64) }
+    };
+    if facts.is_still() || settings.format.is_still() {
+        let shorter = settings.resolution.map_or(facts.shorter(), f64::from);
+        return Some(upright(scaled(facts.natural, shorter)));
+    }
+    plan(facts, settings).size.map(upright)
+}
+
 struct Source {
     asset: Retained<AnyObject>,
     video: Option<Retained<AnyObject>>,
@@ -1107,6 +1208,46 @@ mod tests {
     }
 
     #[test]
+    fn one_quality_level_grows_the_file_steadily_and_picks_the_rest() {
+        for (natural, rate) in [((1920., 1080.), 30.), ((3840., 2160.), 60.), ((1080., 1920.), 24.)] {
+            let facts = source(natural, 60., rate);
+            for format in [MediaFormat::Mp4H264, MediaFormat::Mp4Hevc, MediaFormat::M4a] {
+                let mut last = 0;
+                for step in 0..=100 {
+                    let made = auto_settings(&facts, format, step as f64 / 100.);
+                    let bytes = estimate(&facts, &made).unwrap();
+                    assert!(bytes >= last, "{format:?} {natural:?} at {step}: {bytes} < {last}");
+                    last = bytes;
+                }
+            }
+            for step in 0..=10 {
+                let made = auto_settings(&facts, MediaFormat::Mp4Hevc, step as f64 / 10.);
+                assert_eq!(made.target_bytes, None, "one pass, never too big to make");
+            }
+            let best = auto_settings(&facts, MediaFormat::Mp4H264, 1.);
+            assert_eq!(best.frame_rate, None);
+            let size = picture_size(&facts, &best).unwrap();
+            assert_eq!(size, (natural.0 as u64, natural.1 as u64));
+            let least = auto_settings(&facts, MediaFormat::Mp4H264, 0.);
+            let (w, h) = picture_size(&facts, &least).unwrap();
+            assert!(w.min(h) <= 480, "{w}x{h}");
+            assert_eq!(least.frame_rate, (rate > 25.).then_some(24));
+        }
+    }
+
+    #[test]
+    fn one_quality_level_trades_a_pictures_pixels_late() {
+        let mut photo = source((4032., 3024.), 0., 0.);
+        photo.has_audio = false;
+        let best = auto_settings(&photo, MediaFormat::Jpeg, 1.);
+        assert_eq!((best.resolution, best.quality, best.target_bytes), (None, 1., None));
+        assert_eq!(auto_settings(&photo, MediaFormat::Jpeg, 0.4).quality, 0.4);
+        assert_eq!(auto_settings(&photo, MediaFormat::Jpeg, 0.6).resolution, None);
+        assert_eq!(auto_settings(&photo, MediaFormat::Jpeg, 0.1).resolution, Some(720));
+        assert_eq!(picture_size(&photo, &auto_settings(&photo, MediaFormat::Heif, 0.2)), Some((1440, 1080)));
+    }
+
+    #[test]
     fn a_tight_budget_shrinks_a_picture_left_at_source_size() {
         let source = source((3840., 2160.), 120., 60.);
         let made = plan(&source, &settings(Some(10_000_000), None));
@@ -1279,6 +1420,28 @@ mod tests {
             assert_eq!(probe(&made, "v", "codec_name"), ["h264"]);
             assert_eq!(probe(&made, "a", "codec_name"), ["aac"]);
             assert_eq!(heard.get(), 1.);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn one_quality_level_comes_out_as_shown() {
+            let dir = folder("level");
+            let Some(source) = movie(&dir, "clip.mp4", &[]) else {
+                return;
+            };
+            let facts = super::super::probe(&source).unwrap();
+            for level in [0.1, 0.35, 0.6, 0.9] {
+                let settings = auto_settings(&facts, MediaFormat::Mp4H264, level);
+                let shown = estimate(&facts, &settings).unwrap() as f64;
+                let (w, h) = picture_size(&facts, &settings).unwrap();
+                let made = convert_media(&source, &settings, &|_| true).unwrap();
+                let after = std::fs::metadata(&made).unwrap().len() as f64;
+                eprintln!("level {level}: {w}x{h} shown {shown} made {after}");
+                assert!((after / shown - 1.).abs() < 0.25, "level {level}: {after} vs {shown}");
+                assert_eq!(probe(&made, "v", "width"), [w.to_string()]);
+                assert_eq!(probe(&made, "v", "height"), [h.to_string()]);
+                std::fs::remove_file(&made).unwrap();
+            }
             std::fs::remove_dir_all(&dir).unwrap();
         }
 

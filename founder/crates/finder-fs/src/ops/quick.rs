@@ -19,8 +19,8 @@ use crate::tags::Tag;
 mod media;
 
 pub use media::{
-    FRAME_RATES, MediaFacts, MediaFormat, MediaSettings, RESOLUTIONS, convert_media, estimate, probe,
-    size_label,
+    FRAME_RATES, MediaFacts, MediaFormat, MediaSettings, RESOLUTIONS, auto_settings, convert_media,
+    estimate, picture_size, probe, size_label,
 };
 
 #[derive(Clone, Debug)]

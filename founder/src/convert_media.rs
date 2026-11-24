@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use finder_fs::ops::{
-    FRAME_RATES, MediaFacts, MediaFormat, MediaSettings, Op, Quick, RESOLUTIONS, estimate, probe,
-    size_label,
+    FRAME_RATES, MediaFacts, MediaFormat, MediaSettings, Op, Quick, RESOLUTIONS, auto_settings,
+    estimate, picture_size, probe, size_label,
 };
 use gpui::{
     AnyElement, App, Bounds, Context, FocusHandle, FontWeight, KeyDownEvent, Render, WeakEntity,
@@ -13,8 +13,8 @@ use gpui::{
 };
 use native_gpui::tokens::SystemColor;
 use native_gpui::{
-    LabelAlign, MenuEntry, NativeSlider, native_button, native_popup, native_slider,
-    native_symbol, window_options,
+    LabelAlign, MenuEntry, NativeSlider, native_button, native_popup, native_segmented,
+    native_slider, native_symbol, window_options,
 };
 use objc2::rc::Retained;
 use objc2_app_kit::{NSWindowStyleMask, NSWindowTitleVisibility};
@@ -33,6 +33,11 @@ const HEAD_ROW: f32 = 48.;
 const BUTTON: f32 = 20.;
 const SIZE_STEPS: f64 = 1000.;
 const QUALITY: f64 = 0.7;
+const LEVEL: f64 = 0.6;
+/// Slider ends: the small sign, then the large; Finder's View Options draws them this size.
+const END_SMALL: f32 = 10.;
+const END_LARGE: f32 = 13.;
+const MODES: [&str; 2] = ["Simple", "Custom"];
 
 /// What the chosen items are; each kind keeps its own last choices.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -74,6 +79,10 @@ impl MediaKind {
 /// The panel's choices, kept per kind for the next time.
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Choice {
+    /// One quality slider decides everything; otherwise each setting is chosen.
+    simple: bool,
+    /// The one slider's place, 0 smallest to 1 best.
+    level: f64,
     format: usize,
     resolution: Option<u32>,
     frame_rate: Option<u32>,
@@ -89,14 +98,25 @@ impl Choice {
             .stringForKey(&kind.slot())
             .map(|text| text.to_string())
             .unwrap_or_default();
+        Choice::parse(&text)
+    }
+
+    fn parse(text: &str) -> Choice {
         let fields: Vec<f64> = text
             .split(';')
             .map(|field| field.parse().unwrap_or(0.))
             .collect();
         let field = |at: usize| fields.get(at).copied().unwrap_or(0.);
         let whole = |at: usize| (field(at) > 0.).then(|| field(at) as u32);
-        if fields.len() != 7 {
+        // Choices kept before the one-slider mode came have 7 fields, and stay simple.
+        let (simple, level) = match fields.len() {
+            9 => (field(7) == 1., field(8).clamp(0., 1.)),
+            _ => (true, LEVEL),
+        };
+        if fields.len() != 7 && fields.len() != 9 {
             return Choice {
+                simple,
+                level,
                 format: 0,
                 resolution: None,
                 frame_rate: None,
@@ -107,6 +127,8 @@ impl Choice {
             };
         }
         Choice {
+            simple,
+            level,
             format: field(0) as usize,
             resolution: whole(1),
             frame_rate: whole(2),
@@ -118,8 +140,16 @@ impl Choice {
     }
 
     fn remember(&self, kind: MediaKind) {
-        let text = format!(
-            "{};{};{};{:.3};{};{};{}",
+        let text = self.text();
+        unsafe {
+            NSUserDefaults::standardUserDefaults()
+                .setObject_forKey(Some(&NSString::from_str(&text)), &kind.slot());
+        }
+    }
+
+    fn text(&self) -> String {
+        format!(
+            "{};{};{};{:.3};{};{};{};{};{:.3}",
             self.format,
             self.resolution.unwrap_or(0),
             self.frame_rate.unwrap_or(0),
@@ -127,11 +157,9 @@ impl Choice {
             self.limit as u8,
             self.target.unwrap_or(0),
             self.audio as u8,
-        );
-        unsafe {
-            NSUserDefaults::standardUserDefaults()
-                .setObject_forKey(Some(&NSString::from_str(&text)), &kind.slot());
-        }
+            self.simple as u8,
+            self.level,
+        )
     }
 }
 
@@ -191,6 +219,11 @@ impl ConvertMedia {
     }
 
     fn settings(&self) -> MediaSettings {
+        if self.choice.simple {
+            if let Some(facts) = &self.facts {
+                return auto_settings(facts, self.format(), self.choice.level);
+            }
+        }
         MediaSettings {
             target_bytes: self.choice.limit.then(|| self.target()),
             ..self.unlimited()
@@ -260,17 +293,20 @@ impl ConvertMedia {
 
     /// Width × height the picture comes out at.
     fn output_size(&self) -> Option<String> {
-        let facts = self.facts?;
-        let scale = self
-            .choice
-            .resolution
-            .map_or(1., |side| (side as f64 / facts.shorter()).min(1.));
-        let even = |value: f64| ((value * scale / 2.).round() * 2.).max(2.) as u64;
-        Some(format!(
-            "{} \u{d7} {}",
-            even(facts.upright.0),
-            even(facts.upright.1)
-        ))
+        let (w, h) = picture_size(self.facts.as_ref()?, &self.settings())?;
+        Some(format!("{w} \u{d7} {h}"))
+    }
+
+    /// What the one slider makes: the picture's size and, when frames are dropped, their rate.
+    fn output(&self) -> Option<String> {
+        let mut parts = vec![self.output_size()?];
+        let settings = self.settings();
+        if let (Some(fps), Some(facts)) = (settings.frame_rate, self.facts) {
+            if (fps as f64) < facts.frame_rate - 0.5 {
+                parts.push(format!("{fps} fps"));
+            }
+        }
+        Some(parts.join(" \u{b7} "))
     }
 
     fn summary(&self) -> String {
@@ -306,7 +342,9 @@ impl ConvertMedia {
     fn convert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let settings = self.settings();
         let mut choice = self.choice;
-        choice.target = settings.target_bytes.or(choice.target);
+        if !choice.simple {
+            choice.target = settings.target_bytes.or(choice.target);
+        }
         choice.remember(self.kind);
         let op = Op::Quick(Quick::ConvertMedia {
             items: self.items.clone(),
@@ -320,12 +358,96 @@ impl ConvertMedia {
 
     fn sheet(&self, width: f32, hair: f32, this: &WeakEntity<Self>) -> Sheet {
         let mut sheet = Sheet::new(width, hair);
-        let format = self.format();
         sheet.card(
             "ng.finder.convert.head",
             None,
-            vec![Row::new(self.head()).tall(HEAD_ROW), self.format_row(this)],
+            vec![
+                Row::new(self.head()).tall(HEAD_ROW),
+                self.format_row(this),
+                self.mode_row(this),
+            ],
         );
+        if self.choice.simple {
+            self.simple_card(&mut sheet, this);
+        } else {
+            self.custom_cards(&mut sheet, this);
+        }
+        let title = match self.items.len() {
+            1 => "Convert".to_string(),
+            many => format!("Convert {many} Items"),
+        };
+        let this = this.clone();
+        let button = native_button("ng.finder.convert.go", title)
+            .control_size(COMPACT.controls())
+            .default_button(true)
+            .on_click(move |_, window, cx| {
+                this.update(cx, |view, cx| view.convert(window, cx)).ok();
+            });
+        sheet.button(button, BUTTON);
+        sheet
+    }
+
+    /// One slider; the size plan picks resolution, frame rate and sound for it.
+    fn simple_card(&self, sheet: &mut Sheet, this: &WeakEntity<Self>) {
+        let level = self.choice.level;
+        let slider = native_slider("ng.finder.convert.level", level * 100.).range(0., 100.);
+        let mut rows = vec![self.slider(
+            this,
+            "Quality",
+            Some(level_name(level).to_string()),
+            ("star", "star.fill"),
+            slider,
+            Rc::new(|_, choice, value| choice.level = (value / 100.).clamp(0., 1.)),
+        )];
+        if let Some(output) = self.output() {
+            rows.push(self.fact_row("ng.finder.convert.output", "Comes out at", &output));
+        }
+        if let Some(bytes) = self.facts.and_then(|facts| estimate(&facts, &self.settings())) {
+            let about = format!("About {}", size_label(bytes));
+            rows.push(self.fact_row("ng.finder.convert.estimate", "Estimated size", &about));
+        }
+        sheet.card("ng.finder.convert.simple", None, rows);
+    }
+
+    fn fact_row(&self, id: &'static str, title: &str, value: &str) -> Row {
+        Row::new(COMPACT.labelled(
+            title,
+            SystemColor::Label,
+            COMPACT
+                .label(id, value)
+                .color(SystemColor::SecondaryLabel)
+                .align(LabelAlign::Right),
+        ))
+    }
+
+    fn mode_row(&self, this: &WeakEntity<Self>) -> Row {
+        let this = this.clone();
+        let control = native_segmented("ng.finder.convert.mode", !self.choice.simple as usize)
+            .segments(MODES)
+            .control_size(COMPACT.controls())
+            .on_change(move |at: &usize, _, cx| {
+                let simple = *at == 0;
+                this.update(cx, |view, cx| {
+                    let choice = Choice {
+                        simple,
+                        ..view.choice
+                    };
+                    view.change(cx, choice)
+                })
+                .ok();
+            });
+        Row::new(
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(control),
+        )
+    }
+
+    fn custom_cards(&self, sheet: &mut Sheet, this: &WeakEntity<Self>) {
+        let format = self.format();
         if format.has_picture() && self.kind != MediaKind::Sound {
             let mut rows = vec![self.resolution_row(this)];
             if self.kind == MediaKind::Movie {
@@ -345,14 +467,7 @@ impl ConvertMedia {
         }
         if let Some(bytes) = self.facts.and_then(|facts| estimate(&facts, &self.settings())) {
             let about = format!("About {}", size_label(bytes));
-            rows.push(Row::new(COMPACT.labelled(
-                "Estimated size",
-                SystemColor::Label,
-                COMPACT
-                    .label("ng.finder.convert.estimate", &about)
-                    .color(SystemColor::SecondaryLabel)
-                    .align(LabelAlign::Right),
-            )));
+            rows.push(self.fact_row("ng.finder.convert.estimate", "Estimated size", &about));
         }
         sheet.card("ng.finder.convert.size", Some("Size"), rows);
         if self.kind == MediaKind::Movie && format.has_picture() {
@@ -361,19 +476,6 @@ impl ConvertMedia {
             });
             sheet.card("ng.finder.convert.sound", None, vec![audio]);
         }
-        let title = match self.items.len() {
-            1 => "Convert".to_string(),
-            many => format!("Convert {many} Items"),
-        };
-        let this = this.clone();
-        let button = native_button("ng.finder.convert.go", title)
-            .control_size(COMPACT.controls())
-            .default_button(true)
-            .on_click(move |_, window, cx| {
-                this.update(cx, |view, cx| view.convert(window, cx)).ok();
-            });
-        sheet.button(button, BUTTON);
-        sheet
     }
 
     fn head(&self) -> AnyElement {
@@ -459,7 +561,7 @@ impl ConvertMedia {
             "ng.finder.convert.resolution",
             "Resolution",
             self.output_size(),
-            ("rectangle", "rectangle"),
+            ("photo", "photo"),
             (stops, at),
             |choice, side| choice.resolution = side,
         )
@@ -477,7 +579,7 @@ impl ConvertMedia {
             "ng.finder.convert.fps",
             "Frame rate",
             shown.map(|fps| format!("{} fps", fps.round() as u64)),
-            ("tortoise", "hare"),
+            ("film", "film.stack"),
             (stops, at),
             |choice, fps| choice.frame_rate = fps,
         )
@@ -490,7 +592,7 @@ impl ConvertMedia {
             this,
             "Quality",
             Some(format!("{}%", (self.choice.quality * 100.).round() as u64)),
-            ("sparkle", "sparkles"),
+            ("star", "star.fill"),
             slider,
             Rc::new(|_, choice, value| choice.quality = (value / 100.).clamp(0., 1.)),
         )
@@ -567,7 +669,7 @@ fn slider_row(
             .flex()
             .items_center()
             .justify_center()
-            .child(native_symbol(id, name, side, FontWeight::NORMAL))
+            .child(native_symbol(id, name, side, FontWeight::NORMAL).tint(SystemColor::SecondaryLabel))
     };
     let label = div()
         .h(px(COMPACT.line))
@@ -586,9 +688,9 @@ fn slider_row(
         .flex()
         .items_center()
         .gap(px(6.))
-        .child(end("least", least, 10.))
+        .child(end("least", least, END_SMALL))
         .child(div().flex_1().child(slider))
-        .child(end("most", most, 16.));
+        .child(end("most", most, END_LARGE));
     Row::new(
         div()
             .size_full()
@@ -601,6 +703,17 @@ fn slider_row(
             .child(track),
     )
     .tall(SLIDER_ROW)
+}
+
+/// The one slider's place in words.
+fn level_name(level: f64) -> &'static str {
+    match level {
+        l if l < 0.2 => "Smallest",
+        l if l < 0.45 => "Small",
+        l if l < 0.7 => "Good",
+        l if l < 0.9 => "High",
+        _ => "Best",
+    }
 }
 
 impl Render for ConvertMedia {
@@ -706,6 +819,20 @@ mod tests {
         assert_eq!(round_size(1_234_567.), 1_200_000);
         assert_eq!(round_size(456_789.), 460_000);
         assert_eq!(round_size(9_960.), 10_000);
+    }
+
+    #[test]
+    fn choices_round_trip_and_older_ones_open_simple() {
+        let old = Choice::parse("1;720;24;0.300;1;5000000;0");
+        assert!(old.simple);
+        assert_eq!((old.format, old.resolution, old.target), (1, Some(720), Some(5_000_000)));
+        let custom = Choice {
+            simple: false,
+            level: 0.25,
+            ..old
+        };
+        assert_eq!(Choice::parse(&custom.text()), custom);
+        assert!(Choice::parse("").simple);
     }
 
     #[test]
