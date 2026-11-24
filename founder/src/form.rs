@@ -14,7 +14,7 @@ use native_gpui::{
 use objc2::rc::Retained;
 use objc2::{AnyThread, MainThreadOnly};
 use objc2_app_kit::{
-    NSControlSize, NSFont, NSImage, NSModalResponseOK, NSOpenPanel, NSPopUpButton, NSTextField,
+    NSControlSize, NSFont, NSImage, NSModalResponseOK, NSPopUpButton, NSTextField,
     NSWindow,
 };
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSRunLoop, NSSize, NSString, NSURL};
@@ -489,7 +489,9 @@ pub(crate) fn choose_file<V: 'static>(
         let Some(mtm) = MainThreadMarker::new() else {
             return;
         };
-        let panel = NSOpenPanel::openPanel(mtm);
+        let Some(panel) = crate::open_panel(mtm) else {
+            return;
+        };
         crate::chrome::toolbar::system_corners_of(&panel);
         if let Some(from) = from {
             panel.setDirectoryURL(Some(&NSURL::fileURLWithPath(&NSString::from_str(

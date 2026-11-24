@@ -18,7 +18,7 @@ use objc2_app_kit::{
     NSAccessibility, NSAccessibilityHeadingRole, NSAccessibilityMenuButtonRole, NSApplication,
     NSBezelStyle, NSButton, NSCellImagePosition, NSColor, NSControlTextDidChangeNotification,
     NSEvent, NSFocusRingType, NSFont, NSImage, NSImageScaling, NSImageSymbolConfiguration,
-    NSImageView, NSLineBreakMode, NSMenuItem, NSModalResponseOK, NSOpenPanel,
+    NSImageView, NSLineBreakMode, NSMenuItem, NSModalResponseOK,
     NSPopUpArrowPosition, NSPopUpButton, NSPopUpButtonCell, NSScrollView, NSTextAlignment,
     NSTextField, NSTextFieldBezelStyle, NSView, NSWorkspace,
 };
@@ -286,10 +286,11 @@ impl FinderDemo {
         self.close_customizer();
         let is_local_dir =
             key.starts_with('/') && !crate::remote::is_remote(&key) && Path::new(key.as_ref()).is_dir();
-        let pref = sidebar_fallback
-            .then(|| prefs::sidebar_icon(key.as_ref()))
-            .flatten();
-        let (decoration, svg, art_is_override) = match pref.as_ref().and_then(|p| p.art.as_ref()) {
+        // The app's own copy of the icon wins: a folder's xattrs vanish whenever something
+        // rewrites the folder (sync, copies, other apps), the stored copy doesn't.
+        let stored = prefs::sidebar_icon(key.as_ref());
+        let pref = sidebar_fallback.then(|| stored.clone()).flatten();
+        let (decoration, svg, art_is_override) = match stored.as_ref().and_then(|p| p.art.as_ref()) {
             Some(SidebarArt::Symbol(name)) => (Some(Decoration::Symbol(name.clone())), None, true),
             Some(SidebarArt::Emoji(text)) => (Some(Decoration::Emoji(text.clone())), None, true),
             Some(SidebarArt::Svg(markup)) => (None, Some(markup.clone()), true),
@@ -426,9 +427,6 @@ impl FinderDemo {
                         };
                         match disk_res {
                             Ok(()) => {
-                                if sidebar_fallback {
-                                    prefs::set_sidebar_icon_art(&customizer.key, None);
-                                }
                                 customizer.art_is_override = false;
                                 crate::custom::set_custom_icon(&customizer.key, true);
                                 for image in
@@ -437,22 +435,19 @@ impl FinderDemo {
                                     cx.drop_image(image, None);
                                 }
                             }
-                            Err(_) if sidebar_fallback => {
-                                prefs::set_sidebar_icon_art(&customizer.key, Some(art_from(dec)));
-                                customizer.art_is_override = true;
-                            }
+                            Err(_) if sidebar_fallback => customizer.art_is_override = true,
                             Err(error) => {
                                 let msg = error.to_string();
                                 return self.complain(&msg);
                             }
                         }
+                        // Always keep our own copy too, so the icon survives losing the xattr.
+                        prefs::set_sidebar_icon_art(&customizer.key, Some(art_from(dec)));
                         customizer.decoration = Some(dec.clone());
                         customizer.svg = None;
                     }
                     None => {
-                        if sidebar_fallback {
-                            prefs::set_sidebar_icon_art(&customizer.key, None);
-                        }
+                        prefs::set_sidebar_icon_art(&customizer.key, None);
                         if is_local_dir {
                             match folder_icon::write(&folder, None) {
                                 Ok(()) => {
@@ -484,7 +479,13 @@ impl FinderDemo {
                     let Some(mtm) = MainThreadMarker::new() else {
                         return;
                     };
-                    let panel = NSOpenPanel::openPanel(mtm);
+                    let Some(panel) = crate::open_panel(mtm) else {
+                        this.update(cx, |this, _| {
+                            this.complain("Could not open the file picker. Try again in a moment.")
+                        })
+                        .ok();
+                        return;
+                    };
                     panel.setCanChooseFiles(true);
                     panel.setCanChooseDirectories(false);
                     panel.setAllowsMultipleSelection(false);
@@ -532,22 +533,17 @@ impl FinderDemo {
                         ))
                     };
                     let art_is_override = match disk_res {
-                        Ok(()) => {
-                            if sidebar_fallback {
-                                prefs::set_sidebar_icon_art(&key, None);
-                            }
-                            false
-                        }
-                        Err(_) if sidebar_fallback => {
-                            prefs::set_sidebar_icon_art(&key, Some(SidebarArt::Svg(svg.clone())));
-                            true
-                        }
+                        Ok(()) => false,
+                        Err(_) if sidebar_fallback => true,
                         Err(error) => {
                             this.update(cx, |this, _| this.complain(&error.to_string()))
                                 .ok();
                             return;
                         }
                     };
+                    // The markup itself is kept, never the chosen file's path: moving,
+                    // renaming or deleting that file changes nothing.
+                    prefs::set_sidebar_icon_art(&key, Some(SidebarArt::Svg(svg.clone())));
                     this.update(cx, |this, cx| {
                         if is_local_dir && !art_is_override {
                             crate::custom::set_custom_icon(&key, false);

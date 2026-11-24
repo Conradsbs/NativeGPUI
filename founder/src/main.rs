@@ -89,6 +89,7 @@ fn main() {
         ));
     }
     prefs::share_folder_looks();
+    prefs::restore_folder_icons();
     settings::apply_names();
     app::EARLY_SIDEBAR.set(Some(app::ask_sidebar()));
     std::thread::spawn(|| finder_fs::words::say(""));
@@ -184,6 +185,20 @@ fn main() {
 
 fn home() -> PathBuf {
     volumes::standard(volumes::Standard::Home).unwrap_or_else(|| PathBuf::from("/"))
+}
+
+/// An open panel, or `None` when AppKit can't make one. `+[NSOpenPanel openPanel]` came back
+/// nil on macOS 27 after the app had run for most of a day, and objc2's binding aborts on nil
+/// (crash 2026-11-24 choosing a folder SVG), so ask for it as an optional and fall back to a
+/// plain alloc/init before giving up.
+pub(crate) fn open_panel(
+    mtm: objc2_foundation::MainThreadMarker,
+) -> Option<objc2::rc::Retained<objc2_app_kit::NSOpenPanel>> {
+    use objc2::{ClassType, MainThreadOnly, msg_send};
+    use objc2_app_kit::NSOpenPanel;
+    let shared: Option<objc2::rc::Retained<NSOpenPanel>> =
+        unsafe { msg_send![NSOpenPanel::class(), openPanel] };
+    shared.or_else(|| unsafe { msg_send![NSOpenPanel::alloc(mtm), init] })
 }
 
 pub(crate) fn store() -> PathBuf {

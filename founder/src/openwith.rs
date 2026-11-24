@@ -341,7 +341,9 @@ pub(crate) fn choose_app(files: Vec<PathBuf>, always: bool, cx: &mut Context<Fin
             panel: RefCell::new(None),
         });
         let filter: Retained<Filter> = unsafe { msg_send![super(filter), init] };
-        let panel = NSOpenPanel::openPanel(mtm);
+        let Some(panel) = crate::open_panel(mtm) else {
+            return;
+        };
         crate::chrome::toolbar::system_corners_of(&panel);
         *filter.ivars().panel.borrow_mut() = Some(Weak::new(&panel));
         panel.setTitle(Some(&NSString::from_str("Choose Application")));

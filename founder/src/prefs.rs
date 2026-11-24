@@ -558,6 +558,58 @@ pub(crate) fn set_sidebar_icon_art(id: &str, art: Option<SidebarArt>) {
     edit_sidebar_icon(id, |entry| entry.art = art);
 }
 
+/// Keeps our own copy of an icon found only on the folder (set before the app kept copies,
+/// or by another app), so it survives the folder losing its xattrs later.
+pub(crate) fn adopt_sidebar_icon_art(id: &str, art: SidebarArt) {
+    if SIDEBAR_ICONS_CACHE
+        .read()
+        .get(id)
+        .is_some_and(|pref| pref.art.is_some())
+    {
+        return;
+    }
+    set_sidebar_icon_art(id, Some(art));
+}
+
+/// Puts each stored folder icon back on its folder when the folder lost it (copied, synced
+/// or rewritten by another app), so macOS's own folder icons in lists show it again. Runs
+/// once at launch, off the main thread; folders we can't write to are left alone.
+pub(crate) fn restore_folder_icons() {
+    let stored: Vec<(String, SidebarArt)> = SIDEBAR_ICONS_CACHE
+        .read()
+        .iter()
+        .filter_map(|(id, pref)| Some((id.clone(), pref.art.clone()?)))
+        .collect();
+    std::thread::Builder::new()
+        .name("folder-icons".into())
+        .spawn(move || {
+            use finder_fs::folder_icon::{self, Decoration};
+            for (id, art) in stored {
+                let folder = Path::new(&id);
+                if !id.starts_with('/') || id == "/" || crate::remote::is_remote(&id) || !folder.is_dir()
+                {
+                    continue;
+                }
+                let _ = match art {
+                    SidebarArt::Svg(svg) => (folder_icon::read_svg(folder).as_deref()
+                        != Some(svg.as_str()))
+                    .then(|| folder_icon::write_svg(folder, Some(&svg))),
+                    SidebarArt::Symbol(name) => {
+                        let want = Decoration::Symbol(name);
+                        (folder_icon::read(folder).as_ref() != Some(&want))
+                            .then(|| folder_icon::write(folder, Some(&want)))
+                    }
+                    SidebarArt::Emoji(text) => {
+                        let want = Decoration::Emoji(text);
+                        (folder_icon::read(folder).as_ref() != Some(&want))
+                            .then(|| folder_icon::write(folder, Some(&want)))
+                    }
+                };
+            }
+        })
+        .ok();
+}
+
 pub(crate) fn set_sidebar_icon_color(id: &str, color: Option<u8>) {
     edit_sidebar_icon(id, |entry| entry.color = color);
 }

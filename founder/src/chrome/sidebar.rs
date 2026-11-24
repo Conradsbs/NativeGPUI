@@ -163,6 +163,7 @@ fn customized_glyph(id: &str, path: Option<&Path>, base: Glyph) -> Glyph {
     }
     if let Some(path) = path {
         if let Some(svg) = finder_fs::folder_icon::read_svg(path) {
+            prefs::adopt_sidebar_icon_art(id, SidebarArt::Svg(svg.clone()));
             let svg = intern(&svg);
             return match color {
                 Some(color) => Glyph::TintedSvg(svg, color),
@@ -171,6 +172,7 @@ fn customized_glyph(id: &str, path: Option<&Path>, base: Glyph) -> Glyph {
         }
         match finder_fs::folder_icon::read(path) {
             Some(Decoration::Symbol(name)) if system_symbol(&name).is_some() => {
+                prefs::adopt_sidebar_icon_art(id, SidebarArt::Symbol(name.clone()));
                 let name = intern(&name);
                 return match color {
                     Some(color) => Glyph::TintedSymbol(name, color),
@@ -178,6 +180,7 @@ fn customized_glyph(id: &str, path: Option<&Path>, base: Glyph) -> Glyph {
                 };
             }
             Some(Decoration::Emoji(emoji)) if !emoji.is_empty() => {
+                prefs::adopt_sidebar_icon_art(id, SidebarArt::Emoji(emoji.clone()));
                 return Glyph::Emoji(intern(&emoji));
             }
             _ if path.join("Icon\r").exists() => return Glyph::FileIcon(intern_path(path)),
