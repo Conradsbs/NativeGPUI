@@ -37,7 +37,7 @@ pub(crate) fn toggle(_: &ShowProgressWindow, cx: &mut App) {
         Some(open) => {
             open.update(cx, |_, window, _| window.remove_window()).ok();
         }
-        None => open(true, cx),
+        None => open(true, false, cx),
     }
 }
 
@@ -47,22 +47,27 @@ pub(crate) fn present(cx: &mut App) {
             open.update(cx, |_, window, _| window.activate_window())
                 .ok();
         }),
-        None => open(true, cx),
+        None => open(true, true, cx),
     }
 }
 
 pub(crate) fn reveal(cx: &mut App) {
     if !shown() {
-        open(false, cx);
+        open(false, true, cx);
     }
 }
 
-fn open(focus: bool, cx: &mut App) {
+/// `auto`: opened for an operation, not by the person, so it closes once nothing is left to show.
+fn open(focus: bool, auto: bool, cx: &mut App) {
     // Deferred: the first draw reads every Finder window, and callers are inside one's update.
     cx.defer(move |cx| {
         let Some(mtm) = MainThreadMarker::new().filter(|_| !shown()) else {
             return;
         };
+        // The job that asked for the window can finish during the deferrals.
+        if auto && idle(cx) {
+            return;
+        }
         let mut rows: Vec<f32> = demos(cx)
             .iter()
             .flat_map(|demo| demo.read(cx).jobs.iter().filter(|job| job.shown()))
@@ -91,13 +96,17 @@ fn open(focus: bool, cx: &mut App) {
                     cx.on_release(|_, _| OPEN.set(None)).detach();
                     let focus = cx.focus_handle();
                     window.focus(&focus, cx);
-                    Progress {
+                    let mut progress = Progress {
                         focus,
                         watching: HashMap::new(),
                         tall,
-                        had_rows: !rows.is_empty(),
+                        had_rows: auto || !rows.is_empty(),
                         ticking: false,
-                    }
+                        asked_h: LAST_ROW_H,
+                    };
+                    // Now, not on the first draw: a job ending before then must still close it.
+                    progress.watch(window, cx);
+                    progress
                 })
             },
         );
@@ -105,11 +114,26 @@ fn open(focus: bool, cx: &mut App) {
     });
 }
 
+/// Every list that can run an operation: each window's, and the second list of a split
+/// window, which is no window's root but asks its own questions and runs its own jobs.
 fn demos(cx: &App) -> Vec<Entity<FinderDemo>> {
     cx.windows()
         .into_iter()
         .filter_map(|window| window.downcast::<FinderDemo>()?.entity(cx).ok())
+        .flat_map(|demo| {
+            let peer = demo.read(cx).peer.clone();
+            std::iter::once(demo).chain(peer)
+        })
         .collect()
+}
+
+/// Nothing to draw: no question, no job past its delay, no Drive upload row.
+fn idle(cx: &App) -> bool {
+    let busy = demos(cx).iter().any(|demo| {
+        let demo = demo.read(cx);
+        demo.conflict.is_some() || demo.jobs.iter().any(|job| job.shown())
+    });
+    !busy && crate::drive_sync::jobs_snapshot().is_empty()
 }
 
 fn height(rows: &[f32], mtm: MainThreadMarker) -> Pixels {
@@ -121,12 +145,43 @@ struct Progress {
     focus: FocusHandle,
     watching: HashMap<EntityId, Subscription>,
     tall: Pixels,
-    /// Checked when a job changes, not on draw: a covered window never draws.
+    /// Closes once idle. Checked when a job changes and on every tick and draw: a covered
+    /// window never draws, and a Drive upload ends without a Finder window changing.
     had_rows: bool,
     ticking: bool,
+    /// The last question's height, held while the next one's facts are read.
+    asked_h: f32,
 }
 
 impl Progress {
+    fn watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for demo in demos(cx) {
+            self.watching.entry(demo.entity_id()).or_insert_with(|| {
+                cx.observe_in(&demo, window, |this, _, window, cx| {
+                    this.jobs_changed(window, cx)
+                })
+            });
+        }
+    }
+
+    /// True when it closed.
+    fn close_if_idle(&mut self, cx: &mut Context<Self>) -> bool {
+        let idle = idle(cx);
+        if !idle {
+            self.had_rows = true;
+            return false;
+        }
+        if !self.had_rows {
+            return false;
+        }
+        if let Some(open) = OPEN.get() {
+            cx.defer(move |cx| {
+                open.update(cx, |_, window, _| window.remove_window()).ok();
+            });
+        }
+        true
+    }
+
     fn tick(&mut self, cx: &mut Context<Self>) {
         self.ticking = true;
         cx.spawn(async move |this, cx| {
@@ -137,9 +192,9 @@ impl Progress {
                     for demo in demos(cx) {
                         running |= demo.update(cx, |demo, _| demo.poll_jobs());
                     }
-                    this.ticking = running;
+                    this.ticking = running && !this.close_if_idle(cx);
                     cx.notify();
-                    running
+                    this.ticking
                 });
                 if !matches!(running, Ok(true)) {
                     break;
@@ -150,11 +205,9 @@ impl Progress {
     }
 
     fn jobs_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let shown = demos(cx).iter().any(|demo| demo.read(cx).progress_shown());
-        if self.had_rows && !shown {
-            cx.defer_in(window, |_, window, _| window.remove_window());
-        }
-        self.had_rows |= shown;
+        // A split opened meanwhile brings a list to watch, even while this window is covered.
+        self.watch(window, cx);
+        self.close_if_idle(cx);
         cx.notify();
     }
 }
@@ -165,15 +218,16 @@ impl Render for Progress {
         let mut running = false;
         let mut rows = Vec::new();
         let mut heights = Vec::new();
+        self.watch(window, cx);
         for demo in &demos {
-            self.watching.entry(demo.entity_id()).or_insert_with(|| {
-                cx.observe_in(demo, window, |this, _, window, cx| {
-                    this.jobs_changed(window, cx)
-                })
-            });
             if let Some((row, tall)) = conflict_row(demo, cx) {
+                self.asked_h = tall;
                 heights.push(tall + ROW_H - LAST_ROW_H);
                 rows.push(row);
+            } else if demo.read(cx).conflict.is_some() {
+                // Its facts are still being read: keep the space, never "No operations".
+                heights.push(self.asked_h + ROW_H - LAST_ROW_H);
+                rows.push(div().h(px(self.asked_h)).flex_none().into_any_element());
             }
             for job in demo.read(cx).jobs.iter().filter(|job| job.shown()) {
                 running |= job.running();
@@ -192,7 +246,9 @@ impl Render for Progress {
         {
             close.setEnabled(!asking);
         }
-        self.had_rows |= !rows.is_empty();
+        if self.close_if_idle(cx) {
+            return native_root(div().size_full());
+        }
         if running && !self.ticking {
             self.tick(cx);
         }
