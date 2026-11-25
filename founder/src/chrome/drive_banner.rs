@@ -652,9 +652,15 @@ pub(crate) fn drive_quick_actions_width(is_dir: bool, dataless: bool, key: &str)
     count as f32 * 22.0 + 6.0
 }
 
+/// Row action icons, drawn in the two-tone style of the sidebar icon set.
+const OFFLINE_ICON: &str = include_str!("../../assets/quick-actions/offline.svg");
+const DOWNLOAD_LINK_ICON: &str = include_str!("../../assets/quick-actions/download-link.svg");
+const LINK_ICON: &str = include_str!("../../assets/quick-actions/link.svg");
+const OPEN_WEB_ICON: &str = include_str!("../../assets/quick-actions/open-web.svg");
+
 fn quick_action_button(
     id: (&'static str, usize),
-    symbol: &str,
+    icon: &'static str,
     tooltip: &'static str,
     lit: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -684,7 +690,7 @@ fn quick_action_button(
             cx.stop_propagation();
             on_click(event, window, cx);
         })
-        .children(small_glyph(symbol, 11.5, FontWeight::MEDIUM, icon_color));
+        .children(tokens::svg_glyph(icon, px(16.), icon_color).map(|glyph| glyph.img()));
     native_tooltip("ng.finder.drive.qa.tip", tooltip, btn).into_any_element()
 }
 
@@ -792,7 +798,7 @@ pub(crate) fn drive_quick_actions(
         let key = key.clone();
         bar = bar.child(quick_action_button(
             ("ng.finder.drive.qa.dl", row_index),
-            "icloud.and.arrow.down",
+            OFFLINE_ICON,
             "Make Available Offline",
             lit,
             move |_, _, cx| {
@@ -808,7 +814,7 @@ pub(crate) fn drive_quick_actions(
         let key = key.clone();
         bar = bar.child(quick_action_button(
             ("ng.finder.drive.qa.dlink", row_index),
-            "arrow.down.circle",
+            DOWNLOAD_LINK_ICON,
             "Copy Download Link",
             lit,
             move |_, _, cx| {
@@ -826,7 +832,7 @@ pub(crate) fn drive_quick_actions(
         let key = key.clone();
         bar = bar.child(quick_action_button(
             ("ng.finder.drive.qa.link", row_index),
-            "link",
+            LINK_ICON,
             "Copy Drive Link",
             lit,
             move |_, _, cx| {
@@ -841,7 +847,7 @@ pub(crate) fn drive_quick_actions(
         let this = this.clone();
         bar = bar.child(quick_action_button(
             ("ng.finder.drive.qa.open", row_index),
-            "arrow.up.right.square",
+            OPEN_WEB_ICON,
             "Open in Google Drive",
             lit,
             move |_, _, cx| {
@@ -868,7 +874,7 @@ pub(crate) fn drive_column_quick_action(
     }
     quick_action_button(
         ("ng.finder.drive.col.dlink", row_index),
-        "arrow.down.circle",
+        DOWNLOAD_LINK_ICON,
         "Copy Download Link",
         lit,
         move |_, _, cx| {

@@ -693,6 +693,61 @@ impl Symbol {
     }
 }
 
+/// Rasterises SVG markup drawn in `currentColor` as a glyph painted `color`, keeping each part's own
+/// opacity, so two-tone icon sets keep their light and solid layers.
+pub fn svg_glyph(svg: &str, size: Pixels, color: SystemColor) -> Option<Symbol> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    type Key = (u64, u32, SystemColor, Appearance, u32);
+    thread_local! {
+        static GLYPHS: RefCell<HashMap<Key, Option<Symbol>>> = RefCell::new(HashMap::new());
+    }
+    let appearance = current_appearance();
+    let scale = display_scale();
+    let mut hasher = DefaultHasher::new();
+    svg.hash(&mut hasher);
+    let key = (hasher.finish(), f32::from(size).to_bits(), color, appearance, scale.to_bits());
+    if let Some(hit) = GLYPHS.with_borrow(|cache| cache.get(&key).cloned()) {
+        return hit;
+    }
+    let paint = system_color(color).to_rgb();
+    let built = (|| {
+        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default()).ok()?;
+        let (tw, th) = (tree.size().width(), tree.size().height());
+        let side = (f32::from(size) * scale).round().max(1.) as u32;
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(side, side)?;
+        let fit = (side as f32 / tw).min(side as f32 / th);
+        let transform = resvg::tiny_skia::Transform::from_scale(fit, fit)
+            .post_translate((side as f32 - tw * fit) / 2., (side as f32 - th * fit) / 2.);
+        resvg::render(&tree, transform, &mut pixmap.as_mut());
+        let channel = |value: f32| (value.clamp(0., 1.) * 255.).round() as u8;
+        let bgra = pixmap
+            .data()
+            .chunks_exact(4)
+            .flat_map(|px| {
+                [
+                    channel(paint.b),
+                    channel(paint.g),
+                    channel(paint.r),
+                    channel(px[3] as f32 / 255. * paint.a),
+                ]
+            })
+            .collect();
+        let buffer = RgbaImage::from_raw(side, side, bgra)?;
+        Some(Symbol {
+            image: Arc::new(RenderImage::new(vec![Frame::new(buffer)])),
+            size: gpui::size(size, size),
+            scale,
+        })
+    })();
+    GLYPHS.with_borrow_mut(|cache| {
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(key, built.clone());
+    });
+    built
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct SymbolKey {
     name: String,
