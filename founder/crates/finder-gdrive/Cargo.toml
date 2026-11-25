@@ -1,0 +1,22 @@
+[package]
+name = "finder-gdrive"
+version = "0.1.0"
+edition = "2021"
+description = "Google Drive spoken directly over the Drive REST API with the system's NSURLSession: no Drive app, no File Provider"
+license = "MIT"
+publish = false
+
+[lib]
+name = "finder_gdrive"
+path = "src/lib.rs"
+
+[dependencies]
+finder-sftp = { path = "../finder-sftp" }
+parking_lot = "0.12"
+serde_json = "1"
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = "0.3.2"
+
+[lints.clippy]
+type_complexity = "allow"

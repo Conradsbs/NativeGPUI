@@ -1,10 +1,14 @@
 mod ahead;
+mod backend;
+mod drive;
 mod jobs;
 mod listings;
 mod preview;
 mod promise;
 
 pub(crate) use self::ahead::leave;
+pub(crate) use self::backend::Remote;
+pub(crate) use self::drive::{DRIVE_ROW, drive_account, drive_item, drive_root, is_drive};
 pub(crate) use self::jobs::{Ended, Jobs, cached};
 pub(crate) use self::listings::forget_listings;
 pub(crate) use self::preview::{cached_copy, whole_copy};
@@ -22,6 +26,7 @@ use finder_fs::entry::{Entry as Local, EntryKind};
 use finder_fs::ops::Op;
 use finder_sftp::askpass::{self, Prompt};
 use finder_sftp::{Address, Attrs, Entry, Error, Kind, Server, keychain};
+use finder_gdrive::SCHEME as DRIVE_SCHEME;
 use gpui::{AppContext as _, Context, Window};
 use native_gpui::tokens::FileType;
 use objc2::rc::Retained;
@@ -42,6 +47,7 @@ use crate::quicklook::Look;
 use crate::read::{Trouble, sort_rows};
 
 const SCHEME: &str = "sftp://";
+const SCHEMES: [&str; 2] = [SCHEME, DRIVE_SCHEME];
 /// The askpass helper prints this to ssh's stderr, which `Error::Connect` carries back.
 const CANCELLED: &str = "Found'er: cancelled";
 const CANCEL: u8 = b'x';
@@ -52,7 +58,7 @@ pub(crate) struct Connected {
     pub(crate) path: &'static str,
     pub(crate) host: &'static str,
     pub(crate) name: Option<&'static str>,
-    server: Server,
+    server: Remote,
     uid: Option<u32>,
 }
 
@@ -69,6 +75,9 @@ impl Connected {
 
     /// The computer the given name points at, else the host: "Bakery SFTP" is Bakery's.
     pub(crate) fn known(&self) -> &'static str {
+        if is_drive(self.prefix) {
+            return self.host;
+        }
         let Some(name) = self.name else {
             return self.host;
         };
@@ -98,19 +107,21 @@ pub(crate) enum Then {
     MoveIn(Vec<PathBuf>),
 }
 
+fn scheme(id: &str) -> Option<&'static str> {
+    SCHEMES.into_iter().find(|scheme| id.starts_with(scheme))
+}
+
 pub(crate) fn is_remote(id: &str) -> bool {
-    id.starts_with(SCHEME)
+    scheme(id).is_some()
 }
 
 pub(crate) fn is_prefix(text: &str) -> bool {
-    text.strip_prefix(SCHEME)
-        .is_some_and(|rest| !rest.contains('/'))
+    scheme(text).is_some_and(|scheme| !text[scheme.len()..].contains('/'))
 }
 
 fn split(id: &str) -> (&str, &str) {
-    let at = id[SCHEME.len().min(id.len())..]
-        .find('/')
-        .map_or(id.len(), |at| SCHEME.len() + at);
+    let skip = scheme(id).map_or(0, str::len);
+    let at = id[skip..].find('/').map_or(id.len(), |at| skip + at);
     id.split_at(at)
 }
 
@@ -147,6 +158,9 @@ fn connected(id: &str) -> Option<Connected> {
 
 pub(crate) fn host(id: &str) -> String {
     let prefix = split(id).0;
+    if is_drive(prefix) {
+        return "Google Drive".into();
+    }
     Address::parse(prefix).map_or_else(|| prefix.into(), |address| address.host)
 }
 
@@ -257,7 +271,7 @@ fn connect(address: Address, askpass: Option<&Path>) -> Result<&'static str, Err
     let known = connected(prefix);
     let server = match &known {
         Some(known) => known.server.clone(),
-        None => Server::connect(&address, askpass)?,
+        None => Remote::Sftp(Server::connect(&address, askpass)?),
     };
     let path = match address.path.trim_end_matches('/') {
         "" if address.path.is_empty() => server.home(),
@@ -281,19 +295,25 @@ fn connect(address: Address, askpass: Option<&Path>) -> Result<&'static str, Err
     Ok(path)
 }
 
-fn rows(server: &Server, dir: &'static str) -> Result<Vec<Arc<Row>>, Error> {
+fn rows(server: &Remote, dir: &'static str) -> Result<Vec<Arc<Row>>, Error> {
     let rows = read(server, dir)?;
     listings::store(dir, rows.clone());
     Ok(rows)
 }
 
-fn read(server: &Server, dir: &'static str) -> Result<Vec<Arc<Row>>, Error> {
+fn read(server: &Remote, dir: &'static str) -> Result<Vec<Arc<Row>>, Error> {
     let path = split(dir).1;
+    let drive = server.drive().is_some();
     Ok((server.list(path)?.into_iter())
         .map(|entry| {
             let followed = (entry.attrs.kind() == Kind::Symlink)
                 .then(|| server.stat_follow(&join(path, &entry.name)).ok());
-            row(dir, entry, followed)
+            let row = row(dir, entry, followed);
+            if drive {
+                drive::dressed(row)
+            } else {
+                row
+            }
         })
         .collect())
 }

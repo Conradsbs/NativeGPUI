@@ -378,6 +378,10 @@ impl FinderDemo {
     }
 
     fn visit(&mut self, id: &'static str, hold: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if id == crate::remote::DRIVE_ROW {
+            self.open_google_drive(window, cx);
+            return;
+        }
         if let Some(listing) = crate::smart::listing(id) {
             self.show_tag(listing, window, cx);
             return;
@@ -688,7 +692,7 @@ impl FinderDemo {
             self.connect_server(&line.key, window, cx);
         } else if crate::remote::is_remote(&line.key) {
             let file = PathBuf::from(line.key.as_ref());
-            self.fetch(vec![file], crate::remote::Then::Open, cx);
+            self.open_remote(vec![file], cx);
         } else {
             self.open_files(vec![PathBuf::from(line.key.as_ref())], cx);
         }
@@ -787,7 +791,7 @@ impl FinderDemo {
             .filter(|line| line.row.opens.is_none() && !crate::smart::is_saved(&line.key))
             .map(|line| PathBuf::from(line.key.as_ref()))
             .partition(|file| crate::remote::is_remote(&file.to_string_lossy()));
-        self.fetch(remote, crate::remote::Then::Open, cx);
+        self.open_remote(remote, cx);
         self.open_files(files, cx);
         let folders: Vec<&'static str> = chosen
             .iter()

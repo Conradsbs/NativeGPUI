@@ -305,6 +305,24 @@ fn server_glyph(host: &str) -> Glyph {
     Glyph::Symbol(system_symbol(symbol).map_or("display", |_| symbol))
 }
 
+pub(crate) const GOOGLE_DRIVE_SYMBOL: &str = "triangle";
+
+/// Always there: clicking it connects (signing in the first time); connected, it ejects.
+fn google_drive_row() -> Row {
+    let connected = crate::remote::drive_root(crate::remote::DRIVE_ROW);
+    Row {
+        eject: connected.is_some(),
+        drops: connected.is_some(),
+        muted: true,
+        ..row(
+            connected.unwrap_or(crate::remote::DRIVE_ROW),
+            "Google Drive",
+            // Keyed to the row, not the session, so a custom icon outlives Eject.
+            customized_glyph(crate::remote::DRIVE_ROW, None, Glyph::Symbol(GOOGLE_DRIVE_SYMBOL)),
+        )
+    }
+}
+
 fn listed_row(listed: Listed, location: bool) -> Option<Row> {
     use Special::*;
     let id = match (&listed.path, listed.special) {
@@ -391,6 +409,7 @@ pub(crate) enum Shown {
     Pictures,
     ICloudDrive,
     CloudStorage,
+    GoogleDrive,
     Home,
     Computer,
     HardDisks,
@@ -451,6 +470,7 @@ fn visibility(
         (Shown::Shared, shared),
         (Shown::ICloudDrive, special(Special::ICloudDrive)),
         (Shown::CloudStorage, volumes.cloud != Some(false)),
+        (Shown::GoogleDrive, true),
         (Shown::Home, special(Special::Home)),
         (Shown::Computer, special(Special::Computer)),
         (Shown::HardDisks, disks),
@@ -518,6 +538,7 @@ pub(crate) fn shown_sections() -> Vec<(&'static str, Vec<(Shown, String, CheckSt
             vec![
                 row(Shown::ICloudDrive, said("iCloud Drive")),
                 row(Shown::CloudStorage, said("Cloud Storage")),
+                row(Shown::GoogleDrive, "Google Drive".into()),
                 row(Shown::Home, finder_fs::name::of_path(&home)),
                 row(Shown::Computer, computer),
                 row(Shown::HardDisks, said("Hard disks")),
@@ -552,6 +573,7 @@ fn row_id(shown: Shown) -> Option<&'static str> {
         Shown::AirDrop => return Some(crate::locations::AIRDROP),
         Shown::Bonjour => return Some(crate::locations::NETWORK),
         Shown::Computer => return Some(COMPUTER),
+        Shown::GoogleDrive => return Some(crate::remote::DRIVE_ROW),
         Shown::Home => Standard::Home,
         Shown::Trash => Standard::Trash,
         _ => FOLDERS.iter().find(|(row, _)| *row == shown)?.1,
@@ -723,12 +745,24 @@ pub(crate) fn groups() -> Vec<Group> {
         );
     }
     let mut locations = listed_rows(locations, true);
+    let google_drive = shows(Shown::GoogleDrive);
+    if google_drive {
+        // With the clouds: after iCloud Drive and any File Provider places.
+        let cloud = |row: &Row| {
+            finder_fs::icloud::drive().is_some_and(|drive| Path::new(row.id) == drive)
+                || row.id.contains("/Library/CloudStorage/")
+        };
+        let at = locations.iter().rposition(cloud).map_or(0, |at| at + 1);
+        locations.insert(at, google_drive_row());
+    }
     if shows(Shown::Servers) {
         let end = locations
             .iter()
             .position(|row| row.id == crate::locations::NETWORK || is_trash(row.id))
             .unwrap_or(locations.len());
-        let servers = crate::remote::servers().into_iter().map(|server| Row {
+        let servers = crate::remote::servers().into_iter();
+        let servers = servers.filter(|server| !(google_drive && crate::remote::is_drive(server.prefix)));
+        let servers = servers.map(|server| Row {
             eject: true,
             drops: true,
             muted: true,

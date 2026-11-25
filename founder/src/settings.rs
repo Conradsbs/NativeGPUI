@@ -445,6 +445,7 @@ fn row_icon(shown: Shown, key: bool, y: f32) -> Div {
         Shown::Music => "music",
         Shown::Pictures => "photo",
         Shown::ICloudDrive | Shown::CloudStorage => "icloud",
+        Shown::GoogleDrive => crate::chrome::sidebar::GOOGLE_DRIVE_SYMBOL,
         Shown::Home => "house",
         Shown::Computer => {
             computer = crate::locations::computer_symbol();

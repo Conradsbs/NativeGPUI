@@ -375,8 +375,7 @@ impl FinderDemo {
                                     )
                                 } else if line.row.opens.is_none()
                                     && renaming.as_ref() != Some(&line.key)
-                                    && crate::drive_sync::drive_root_of(std::path::Path::new(line.key.as_ref()))
-                                        .is_some()
+                                    && crate::drive::has_row_actions(std::path::Path::new(line.key.as_ref()))
                                 {
                                     let fb = drive_feedback
                                         .as_ref()

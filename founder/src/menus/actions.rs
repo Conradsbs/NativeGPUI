@@ -68,6 +68,8 @@ pub(crate) enum Act {
     TagColor(&'static str, u8),
     RenameAt(&'static str),
     Eject(&'static str),
+    SignOutDrive(&'static str),
+    ConnectDrive,
     CopyPathname(&'static str),
     CopyPathnames,
     Slideshow,
@@ -232,6 +234,8 @@ impl FinderDemo {
                 self.renaming = Some(id.into());
             }
             Act::Eject(id) => self.eject(id, window, cx),
+            Act::SignOutDrive(id) => self.sign_out_google_drive(id, cx),
+            Act::ConnectDrive => self.open_google_drive(window, cx),
             Act::CopyPathname(id) => {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(id.to_string()))
             }
@@ -294,21 +298,21 @@ impl FinderDemo {
         let Some(path) = self.paths().into_iter().next() else {
             return;
         };
-        if let Some(url) = crate::drive::open_web(&path, path.is_dir(), mode) {
+        if let Some(url) = crate::drive::open_web(&path, crate::drive::is_folder(&path), mode) {
             cx.open_url(&url);
         }
     }
 
     fn drive_link(&self) -> Option<String> {
         let path = self.paths().into_iter().next()?;
-        crate::drive::web_url(&path, path.is_dir())
+        crate::drive::web_url(&path, crate::drive::is_folder(&path))
     }
 
     fn drive_download_links(&self) -> Option<String> {
         let urls: Vec<String> = self
             .paths()
             .into_iter()
-            .filter_map(|path| crate::drive::download_url(&path, path.is_dir()))
+            .filter_map(|path| crate::drive::download_url(&path, crate::drive::is_folder(&path)))
             .collect();
         (!urls.is_empty()).then(|| urls.join("\n"))
     }

@@ -106,6 +106,9 @@ fn ask_servers(volumes: &[volumes::Volume]) {
         .chain(
             crate::remote::servers()
                 .iter()
+                // Google Drive is no computer on the network: asking would only raise
+                // macOS's local-network prompt.
+                .filter(|server| !crate::remote::is_drive(server.prefix))
                 .flat_map(|server| [server.host, server.known()])
                 .map(str::to_owned),
         )

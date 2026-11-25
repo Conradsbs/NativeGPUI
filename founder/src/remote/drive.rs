@@ -1,0 +1,265 @@
+//! Google Drive inside the app: the sidebar row, signing in through the browser, and the bits
+//! where Drive differs from an SFTP server (web-only Google Docs, Drive's own trash).
+//!
+//! Nothing runs until the row is clicked: no daemon, no File Provider, no polling. A connected
+//! Drive is an entry in the server list like any SFTP server, read when a window shows it.
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use block2::RcBlock;
+use finder_gdrive::{Client, Drive, SIGNED_OUT, keychain};
+use finder_sftp::Error;
+use gpui::{AppContext as _, Context, Window};
+use objc2::MainThreadMarker;
+use objc2::rc::Retained;
+use objc2_app_kit::{NSAlert, NSModalResponse, NSWindow};
+use objc2_foundation::NSString;
+
+use super::{Connected, DRIVE_SCHEME, Remote, SERVERS, Then, connected, split};
+use crate::app::FinderDemo;
+use crate::data::{Row, intern};
+
+/// The sidebar row's id while no Drive is connected: clicking it connects or signs in.
+pub(crate) const DRIVE_ROW: &str = DRIVE_SCHEME;
+
+/// The OAuth client registered for cbx finder ("Desktop app" type), baked in at build time
+/// (bundle.sh reads it from ~/.config/cbx-finder/google-oauth.env) so it stays out of the repo.
+/// Google documents that an installed app's secret isn't confidential; PKCE guards each sign-in.
+const CLIENT_ID: &str = match option_env!("CBX_GDRIVE_CLIENT_ID") {
+    Some(id) => id,
+    None => "",
+};
+const CLIENT_SECRET: &str = match option_env!("CBX_GDRIVE_CLIENT_SECRET") {
+    Some(secret) => secret,
+    None => "",
+};
+
+fn client() -> Client {
+    let pick = |env: &str, default: &str| {
+        std::env::var(env)
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| default.to_owned())
+    };
+    Client::new(
+        &pick("CBX_GDRIVE_CLIENT_ID", CLIENT_ID),
+        &pick("CBX_GDRIVE_CLIENT_SECRET", CLIENT_SECRET),
+    )
+}
+
+pub(crate) fn is_drive(id: &str) -> bool {
+    id.starts_with(DRIVE_SCHEME)
+}
+
+/// Where the connected Drive opens: its My Drive.
+pub(crate) fn drive_root(id: &str) -> Option<&'static str> {
+    let prefix = split(id).0;
+    (SERVERS.read().iter())
+        .find(|server| is_drive(server.prefix) && (id == DRIVE_ROW || server.prefix == prefix))
+        .map(|server| server.path)
+}
+
+fn drive_of(id: &str) -> Option<Drive> {
+    connected(id)?.server.drive().cloned()
+}
+
+/// The Drive id and folder-ness of a native Drive item the app has listed; `None` elsewhere.
+pub(crate) fn drive_item(path: &str) -> Option<(String, bool)> {
+    is_drive(path).then(|| drive_of(path)?.known(split(path).1))?
+}
+
+/// The Google account a native Drive item belongs to.
+pub(crate) fn drive_account(path: &str) -> Option<String> {
+    is_drive(path).then(|| drive_of(path).map(|drive| drive.account().to_owned()))?
+}
+
+/// Google Docs, Sheets and Slides read as what they are, not as unknown `.gdoc` files.
+pub(super) fn dressed(row: Arc<Row>) -> Arc<Row> {
+    match finder_gdrive::native_kind(&row.name) {
+        Some(kind) if row.opens.is_none() => {
+            let mut row = (*row).clone();
+            row.kind = kind.into();
+            row.size = "--".into();
+            Arc::new(row)
+        }
+        _ => row,
+    }
+}
+
+/// Lands the session in the server list: `gdrive://<account>/My Drive`.
+fn register(drive: Drive) -> &'static str {
+    let prefix = intern(&format!("{DRIVE_SCHEME}{}", drive.account()));
+    let path = intern(&format!("{prefix}{}", drive.home()));
+    let mut servers = SERVERS.write();
+    if let Some(known) = servers.iter().find(|server| server.prefix == prefix) {
+        drive.disconnect();
+        return known.path;
+    }
+    servers.push(Connected {
+        prefix,
+        path,
+        host: intern("Google Drive"),
+        name: Some(intern("Google Drive")),
+        server: Remote::Drive(drive),
+        uid: None,
+    });
+    path
+}
+
+fn open_in_browser(url: &str) -> bool {
+    Command::new("/usr/bin/open")
+        .arg(url)
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Connects with a kept sign-in; `None` when there is none that still works.
+fn connect_kept(client: Client) -> Result<Option<&'static str>, Error> {
+    for account in keychain::accounts() {
+        let Some(refresh) = keychain::find(&account) else {
+            continue;
+        };
+        match Drive::connect(client.clone(), &account, refresh) {
+            Ok(drive) => return Ok(Some(register(drive))),
+            Err(Error::Connect(text)) if text == SIGNED_OUT => {
+                keychain::forget(&account);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
+fn sign_in(client: Client, cancelled: &dyn Fn() -> bool) -> Result<&'static str, Error> {
+    let (drive, refresh) = Drive::sign_in(client, &open_in_browser, cancelled)?;
+    keychain::store(drive.account(), &refresh);
+    Ok(register(drive))
+}
+
+thread_local! {
+    static SHEET: std::cell::RefCell<Option<(Retained<NSAlert>, Retained<NSWindow>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn show_waiting(parent: Option<Retained<NSWindow>>, cancelled: Arc<AtomicBool>) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str("Sign in to Google Drive in your browser"));
+    alert.setInformativeText(&NSString::from_str(
+        "cbx finder opened Google\u{2019}s sign-in page. When you\u{2019}re done there, \
+         your Drive opens here.",
+    ));
+    alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+    let done = RcBlock::new(move |_: NSModalResponse| {
+        cancelled.store(true, Ordering::Relaxed);
+        SHEET.with_borrow_mut(Option::take);
+    });
+    if let Some(parent) = parent {
+        alert.beginSheetModalForWindow_completionHandler(&parent, Some(&done));
+        SHEET.with_borrow_mut(|sheet| *sheet = Some((alert, parent)));
+    }
+}
+
+fn end_waiting() {
+    if let Some((alert, parent)) = SHEET.with_borrow_mut(Option::take) {
+        parent.endSheet(&alert.window());
+    }
+}
+
+fn complain(message: &str, detail: &str) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(message));
+    alert.setInformativeText(&NSString::from_str(detail));
+    alert.runModal();
+}
+
+impl FinderDemo {
+    /// The sidebar row: open the connected Drive, else connect (signing in if needed).
+    pub(crate) fn open_google_drive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = drive_root(DRIVE_ROW) {
+            self.go(path, window, cx);
+            return;
+        }
+        if client().id.is_empty() {
+            complain(
+                "Google Drive isn\u{2019}t set up in this build.",
+                "It has no Google sign-in client.",
+            );
+            return;
+        }
+        let handle = window.window_handle();
+        let parent = crate::frame::ns_window(window);
+        cx.spawn(async move |this, cx| {
+            let background = cx.background_executor().clone();
+            let kept = background.spawn(async move { connect_kept(client()) }).await;
+            let connected = match kept {
+                Ok(Some(path)) => Ok(path),
+                Ok(None) => {
+                    let cancelled = Arc::new(AtomicBool::new(false));
+                    let shown = cancelled.clone();
+                    cx.update(|_| show_waiting(parent, shown));
+                    let signed = background
+                        .spawn(async move { sign_in(client(), &|| cancelled.load(Ordering::Relaxed)) })
+                        .await;
+                    cx.update(|_| end_waiting());
+                    signed
+                }
+                Err(error) => Err(error),
+            };
+            match connected {
+                Ok(path) => {
+                    crate::data::mounts_changed();
+                    cx.update_window(handle, |_, window, cx| {
+                        this.update(cx, |this, cx| this.go(path, window, cx))
+                    })
+                    .ok();
+                }
+                Err(Error::Cancelled) => {}
+                Err(error) => {
+                    let detail = error.to_string();
+                    cx.update(|_| complain("Couldn\u{2019}t connect to Google Drive.", &detail));
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Ejects the Drive and forgets the sign-in, here and at Google.
+    pub(crate) fn sign_out_google_drive(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(drive) = drive_of(id) else {
+            return;
+        };
+        self.eject_remote(id, cx);
+        let account = drive.account().to_owned();
+        let refresh = drive.refresh_token().to_owned();
+        let client = drive.client().clone();
+        keychain::forget(&account);
+        cx.background_executor()
+            .spawn(async move { finder_gdrive::revoke(&client, &refresh) })
+            .detach();
+    }
+
+    /// Opening from a Drive: Google Docs, Sheets and Slides open on the web, files come down.
+    pub(crate) fn open_remote(&mut self, files: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let (web, fetched): (Vec<PathBuf>, Vec<PathBuf>) = files.into_iter().partition(|file| {
+            let id = file.to_string_lossy();
+            is_drive(&id) && finder_gdrive::native_kind(&id).is_some()
+        });
+        for file in web {
+            if let Some(url) = crate::drive::open_web(&file, false, "open") {
+                cx.open_url(&url);
+            }
+        }
+        if !fetched.is_empty() {
+            self.fetch(fetched, Then::Open, cx);
+        }
+    }
+}

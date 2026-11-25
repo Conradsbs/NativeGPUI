@@ -19,6 +19,8 @@ use crate::data::{Face, Line, Row};
 use crate::view::COLUMN_VIEW;
 
 const AHEAD_BYTES: u64 = 512 << 20;
+/// Over the internet, a folder's look-ahead fetches far less.
+const DRIVE_AHEAD_BYTES: u64 = 48 << 20;
 const CACHE_CAP: u64 = 4 << 30;
 const ORPHAN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const TRIM_EVERY: Duration = Duration::from_secs(600);
@@ -258,8 +260,15 @@ fn job(
     spent: &mut u64,
 ) -> Option<Job> {
     let tier = preview::tier(row, pixels)?;
-    if budgeted && tier.want != Want::Small {
-        if *spent >= AHEAD_BYTES {
+    let drive = super::is_drive(folder);
+    // Drive's rendered thumbnails cost a few kilobytes whatever the file's size.
+    let costs = match tier.want {
+        Want::Small => false,
+        Want::Large => !drive,
+        Want::Whole => true,
+    };
+    if budgeted && costs {
+        if *spent >= if drive { DRIVE_AHEAD_BYTES } else { AHEAD_BYTES } {
             return None;
         }
         *spent += row.bytes;

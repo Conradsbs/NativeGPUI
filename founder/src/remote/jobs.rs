@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use finder_fs::ops::Op;
 use finder_fs::ops::transfer::{Current, End, Failure, Progress};
-use finder_sftp::{Attrs, Error, Kind, Server, safe_name};
+use finder_sftp::{Attrs, Error, Kind, safe_name};
+
+use super::Remote;
 use parking_lot::{Condvar, Mutex};
 
 use super::{Then, connected, split};
@@ -138,7 +140,7 @@ pub(super) fn cache_root() -> PathBuf {
 enum Place {
     Here(PathBuf),
     There {
-        server: Server,
+        server: Remote,
         prefix: &'static str,
         path: String,
     },
@@ -507,7 +509,15 @@ impl Run {
                     self.carry(pairs, true);
                 }
             }
-            Op::Trash(items) => self.shift(landing(&items, |from| Ok((trash(from)?, "")))?),
+            Op::Trash(items) => {
+                let places: Vec<Place> = items.iter().map(|item| place(item)).collect::<Result<_, _>>()?;
+                let on_drive = |at: &Place| matches!(at, Place::There { server, .. } if server.drive().is_some());
+                if places.iter().all(on_drive) {
+                    self.bin(places);
+                } else {
+                    self.shift(landing(&items, |from| Ok((trash(from)?, "")))?);
+                }
+            }
             Op::Rename { path, name } => {
                 finder_fs::ops::check_name(&name)?;
                 let from = place(&path)?;
@@ -528,6 +538,28 @@ impl Run {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Google Drive keeps its own trash, from where drive.google.com puts items back.
+    fn bin(&mut self, places: Vec<Place>) {
+        self.state.progress.lock().items_total = places.len() as u64;
+        for at in places {
+            if self.cancelled() {
+                return;
+            }
+            let Place::There { server, path, .. } = &at else {
+                continue;
+            };
+            let Some(drive) = server.drive() else {
+                continue;
+            };
+            if let Err(error) = once(|| drive.trash(path)) {
+                if !self.failed(&at, &at, error) {
+                    return;
+                }
+            }
+            self.state.progress.lock().items_done += 1;
+        }
     }
 
     fn shift(&mut self, pairs: Vec<(Place, Place)>) {
@@ -744,9 +776,9 @@ fn copy(step: &Step, size: u64, tick: &mut dyn FnMut(u64, u64) -> bool) -> Resul
 }
 
 fn relay(
-    from: &Server,
+    from: &Remote,
     path: &str,
-    into: &Server,
+    into: &Remote,
     to: &str,
     size: u64,
     tick: &mut dyn FnMut(u64, u64) -> bool,

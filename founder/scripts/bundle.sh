@@ -13,6 +13,17 @@ app="dist/$product.app"
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' founder/Cargo.toml | head -1)
 build_number=$(git rev-list --count HEAD 2>/dev/null || echo 0)
 
+# Google Drive's OAuth client lives outside the repo; without it the build has no Drive sign-in.
+oauth="$HOME/.config/cbx-finder/google-oauth.env"
+if [ -f "$oauth" ]; then
+  set -a
+  # shellcheck disable=SC1090
+  . "$oauth"
+  set +a
+else
+  echo "warning: no $oauth; Google Drive sign-in will be unavailable" >&2
+fi
+
 cargo build --release -p founder || exit 1
 
 bin="${CARGO_TARGET_DIR:-target}/release/founder"

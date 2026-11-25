@@ -8,9 +8,30 @@ use objc2_foundation::{NSFileManager, NSString, NSURL};
 const GOOGLE_DRIVE_APP: &str = "/Applications/Google Drive.app";
 const WALK_LIMIT: usize = 512;
 
-/// The Drive item id every synced item keeps in an xattr; `None` off Drive.
+/// The Drive item id: the xattr a Drive-app-synced item keeps, or the id the built-in Drive
+/// listed it under; `None` off Drive.
 pub(crate) fn item_id(path: &Path) -> Option<String> {
-    finder_fs::cloud::drive_item_id(path)
+    match native(path) {
+        Some(native) => crate::remote::drive_item(native).map(|(id, _)| id),
+        None => finder_fs::cloud::drive_item_id(path),
+    }
+}
+
+fn native(path: &Path) -> Option<&str> {
+    path.to_str().filter(|id| crate::remote::is_drive(id))
+}
+
+/// Whether the row gets Drive's quick actions: a Drive-app folder or the built-in Drive.
+pub(crate) fn has_row_actions(path: &Path) -> bool {
+    native(path).is_some() || crate::drive_sync::drive_root_of(path).is_some()
+}
+
+/// `Path::is_dir` that also knows the built-in Drive's folders.
+pub(crate) fn is_folder(path: &Path) -> bool {
+    match native(path) {
+        Some(native) => crate::remote::drive_item(native).is_some_and(|(_, folder)| folder),
+        None => path.is_dir(),
+    }
 }
 
 /// True when every one of `paths` lives inside a Google Drive domain.
@@ -23,7 +44,7 @@ pub(crate) fn is_workspace_doc(path: &Path) -> bool {
     finder_fs::cloud::is_workspace_doc(path)
 }
 
-/// Path to Google Drive.app when installed, for menu icons.
+/// Path to Google Drive.app when installed, for menu icons; else the sidebar's Drive symbol.
 pub(crate) fn app_path() -> Option<&'static str> {
     Path::new(GOOGLE_DRIVE_APP)
         .exists()
@@ -109,7 +130,10 @@ pub(crate) fn open_web(path: &Path, is_dir: bool, mode: &str) -> Option<String> 
         &id,
         is_dir,
         mode,
-        finder_fs::cloud::drive_account(path).as_deref(),
+        native(path)
+            .and_then(crate::remote::drive_account)
+            .or_else(|| finder_fs::cloud::drive_account(path))
+            .as_deref(),
     )
 }
 

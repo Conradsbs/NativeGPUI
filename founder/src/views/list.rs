@@ -1518,7 +1518,7 @@ fn row(
     let ext_w = split_name_ext(&line.row)
         .1
         .map_or(0., |ext| ext_badge_w(ext.len(), look.text));
-    let in_drive = crate::drive_sync::drive_root_of(std::path::Path::new(line.key.as_ref())).is_some();
+    let in_drive = crate::drive::has_row_actions(std::path::Path::new(line.key.as_ref()));
     let drive_qa_w = if in_drive {
         crate::chrome::drive_banner::drive_quick_actions_width(
             line.row.opens.is_some(),

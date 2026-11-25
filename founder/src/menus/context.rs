@@ -88,7 +88,11 @@ pub(crate) fn item(selected: &HashSet<SharedString>, line: &Line) -> Menu {
     let in_selection = selected.contains(&line.key);
     let many = chosen > 1 && in_selection;
     if crate::remote::is_remote(&line.key) {
-        return remote_item(line, many, chosen);
+        let mut menu = remote_item(line, many, chosen);
+        if crate::remote::is_drive(&line.key) && !crate::remote::is_root(&line.key) {
+            drive_rows(&mut menu, selected, line, in_selection);
+        }
+        return menu;
     }
     let symlink = line.row.uti == "public.symlink";
     let original = symlink || line.row.uti == "com.apple.alias-file";
@@ -309,13 +313,15 @@ fn drive_rows(menu: &mut Menu, selected: &HashSet<SharedString>, line: &Line, in
         let item = MenuEntry::item(title);
         match drive_app {
             Some(app) => item.file_icon(native_gpui::tokens::FileType::Path(app)),
-            None => item.symbol("icloud"),
+            None => item.symbol(crate::chrome::sidebar::GOOGLE_DRIVE_SYMBOL),
         }
     };
+    // The built-in Drive keeps nothing on the Mac, so there is nothing to make offline.
+    let native = chosen.iter().any(|path| crate::remote::is_drive(&path.to_string_lossy()));
     let has_downloadable = chosen
         .iter()
         .any(|path| !crate::drive::is_workspace_doc(path));
-    if has_downloadable {
+    if has_downloadable && !native {
         let has_dir = if in_selection {
             selected_lines(selected).any(|line| line.row.opens.is_some())
         } else {
@@ -358,7 +364,7 @@ fn drive_rows(menu: &mut Menu, selected: &HashSet<SharedString>, line: &Line, in
                 Act::DriveVersions,
             );
         }
-    } else if chosen.iter().all(|path| !path.is_dir()) {
+    } else if chosen.iter().all(|path| !crate::drive::is_folder(path)) {
         menu.item(entry("Copy download links"), Act::DriveDownloadLink);
     }
 }
@@ -554,6 +560,7 @@ pub(crate) fn sidebar(id: &SharedString) -> Menu {
     match id.strip_prefix("tag:") {
         Some(name) => tag_row(id, name),
         None if id.starts_with('/') => place_row(id),
+        None if id.as_ref() == crate::remote::DRIVE_ROW => drive_sign_in_row(),
         None if crate::remote::is_remote(id) => server_row(intern(id)),
         None if id.as_ref() == crate::search::RECENTS || crate::locations::is_location(id) => {
             special_row(intern(id))
@@ -595,12 +602,35 @@ fn server_row(at: &'static str) -> Menu {
         MenuEntry::item(format!("Eject \u{201c}{host}\u{201d}")),
         Act::Eject(at),
     );
+    if crate::remote::is_drive(at) {
+        menu.item(
+            MenuEntry::item("Sign Out of Google Drive"),
+            Act::SignOutDrive(at),
+        );
+    }
     menu.separator();
     menu.item(MenuEntry::item("Get Info"), Act::GetInfoAt(at));
+    // The Drive row keeps one icon whether connected or not.
+    let icon = if crate::remote::is_drive(at) {
+        crate::remote::DRIVE_ROW
+    } else {
+        at
+    };
     menu.item(
         MenuEntry::item("Customize Icon\u{2026}"),
-        Act::CustomizeFolder(at),
+        Act::CustomizeFolder(icon),
     );
+    menu
+}
+
+fn drive_sign_in_row() -> Menu {
+    let mut menu = Menu::default();
+    let at = crate::remote::DRIVE_ROW;
+    menu.item(MenuEntry::item("Connect to Google Drive"), Act::ConnectDrive);
+    menu.separator();
+    menu.item(MenuEntry::item("Remove from Sidebar"), Act::RemoveFromSidebar(at));
+    menu.separator();
+    menu.item(MenuEntry::item("Customize Icon\u{2026}"), Act::CustomizeFolder(at));
     menu
 }
 

@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Instant;
 
-use finder_sftp::{Error, Lane, Server};
+use finder_sftp::{Error, Lane};
+
+use super::Remote;
 use gpui::SharedString;
 use parking_lot::Mutex;
 
@@ -28,6 +30,7 @@ const SMALL: u32 = 160;
 /// An EXIF segment is at most 64 KB, so the thumbnail ends inside this.
 const HEAD: u64 = 72 << 10;
 const THUMB_MAX: u64 = 16 << 20;
+const DRIVE_WHOLE: u64 = 8 << 20;
 pub(super) const SHOWN: [Face; 9] = [
     Face::Image,
     Face::Movie,
@@ -141,7 +144,11 @@ pub(super) fn tier(row: &Row, pixels: u32) -> Option<Tier> {
             ready: true,
         });
     }
+    let drive = super::is_drive(&row.path);
     let want = match (embedded(&row.path), pixels <= SMALL) {
+        // Drive renders a thumbnail of anything it can show, at any size.
+        _ if drive && pixels <= SMALL => Want::Small,
+        _ if drive => Want::Large,
         (Some(_), true) => Want::Small,
         (Some(Embedded::Raf), false) => Want::Large,
         _ => Want::Whole,
@@ -153,6 +160,8 @@ pub(super) fn tier(row: &Row, pixels: u32) -> Option<Tier> {
     };
     let local = match want {
         Want::Whole if row.bytes > limit(row.face) => return None,
+        // Over the internet, a picture without Drive's thumbnail comes down only when small.
+        Want::Whole if drive && row.bytes > DRIVE_WHOLE => return None,
         Want::Whole => whole,
         Want::Small => sidecar(whole, "small"),
         Want::Large => sidecar(whole, "large"),
@@ -163,7 +172,7 @@ pub(super) fn tier(row: &Row, pixels: u32) -> Option<Tier> {
 
 pub(crate) fn cached_copy(row: &Row, pixels: u32) -> Option<PathBuf> {
     let tier = tier(row, pixels)?;
-    if tier.want == Want::Small && embedded(&row.path) == Some(Embedded::Raf) {
+    if tier.want == Want::Small && embedded(&row.path) == Some(Embedded::Raf) && !super::is_drive(&row.path) {
         let large = sidecar(cached(&row.path)?, "large");
         if !fresh(&large, row, false) {
             QUEUE
@@ -341,7 +350,11 @@ fn fetch(job: &Job) -> Result<(), Error> {
     Ok(())
 }
 
-fn preview(server: &Server, remote: &str, want: Want, file: u64) -> Result<Option<Vec<u8>>, Error> {
+fn preview(server: &Remote, remote: &str, want: Want, file: u64) -> Result<Option<Vec<u8>>, Error> {
+    if let Some(drive) = server.drive() {
+        // Drive renders its own thumbnails: none of the file has to come down.
+        return drive.thumbnail(remote, if want == Want::Large { 1600 } else { SMALL * 2 });
+    }
     let (start, head) = match embedded(remote) {
         Some(Embedded::Raf) => {
             let Some((offset, len)) = raf_jpeg(&server.read_range(remote, 0, 92)?) else {
