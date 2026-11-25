@@ -49,7 +49,9 @@ pub(crate) struct Cache {
 
 impl Cache {
     fn fetch(&self) {
-        let ok = fresh(&self.local, &self.row, true) || self.download().is_ok();
+        // A folder comes down through a copy job when it is dropped, never as one file.
+        let file = self.row.opens.is_none();
+        let ok = file && (fresh(&self.local, &self.row, true) || self.download().is_ok());
         let _ = self.done.set(ok);
     }
 
@@ -99,6 +101,11 @@ define_class!(
             kind: &NSPasteboardType,
         ) {
             let Cached { cache, wait } = self.ivars();
+            if kind.to_string() != unsafe { NSPasteboardTypeFileURL }.to_string() {
+                // The item's own id, for the sidebar: there at once, nothing to fetch.
+                item.setString_forType(&NSString::from_str(&cache.id), kind);
+                return;
+            }
             let done = if *wait {
                 *cache.done.wait()
             } else {
@@ -233,7 +240,12 @@ impl FinderDemo {
             if provider.respondsToSelector(sel!(setDataProvider:forTypes:)) {
                 let source = file_provider(mtm, &cache, false);
                 let source = ProtocolObject::<dyn NSPasteboardItemDataProvider>::from_ref(&*source);
-                let types = NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }]);
+                let id_type = NSString::from_str(if cache.row.opens.is_some() {
+                    native_gpui::sidebar::FOLDER_PASTEBOARD_TYPE
+                } else {
+                    native_gpui::sidebar::ITEM_PASTEBOARD_TYPE
+                });
+                let types = NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }, &*id_type]);
                 let _: () =
                     unsafe { msg_send![&*provider, setDataProvider: source, forTypes: &*types] };
             }

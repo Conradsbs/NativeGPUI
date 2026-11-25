@@ -184,7 +184,22 @@ fn complain(message: &str, detail: &str) {
 impl FinderDemo {
     /// The sidebar row: open the connected Drive, else connect (signing in if needed).
     pub(crate) fn open_google_drive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(path) = drive_root(DRIVE_ROW) {
+        self.open_google_drive_at(None, window, cx);
+    }
+
+    /// Opens `into` (a Drive folder pinned in the sidebar, say) or else My Drive, connecting
+    /// first when the Drive isn't connected yet (after a restart).
+    pub(crate) fn open_google_drive_at(
+        &mut self,
+        into: Option<&'static str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(into) = into.filter(|into| connected(into).is_some()) {
+            self.go(into, window, cx);
+            return;
+        }
+        if let Some(path) = drive_root(DRIVE_ROW).filter(|_| into.is_none()) {
             self.go(path, window, cx);
             return;
         }
@@ -215,7 +230,9 @@ impl FinderDemo {
                 Err(error) => Err(error),
             };
             match connected {
-                Ok(path) => {
+                Ok(root) => {
+                    // A pinned folder of another account than the one signed in opens My Drive.
+                    let path = into.filter(|into| super::connected(into).is_some()).unwrap_or(root);
                     crate::data::mounts_changed();
                     cx.update_window(handle, |_, window, cx| {
                         this.update(cx, |this, cx| this.go(path, window, cx))

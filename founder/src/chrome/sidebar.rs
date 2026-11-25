@@ -24,7 +24,7 @@ use objc2_foundation::{
 
 use super::strs;
 use crate::app::FinderDemo;
-use crate::data::{intern, intern_path, is_trash, is_volume_root, server_symbol};
+use crate::data::{intern, intern_path, is_trash, is_volume_root, server_symbol, split_key};
 use crate::locations::{COMPUTER, networked_name};
 use crate::ops::After;
 use crate::prefs::{self, SidebarArt};
@@ -197,6 +197,10 @@ fn customized_glyph(id: &str, path: Option<&Path>, base: Glyph) -> Glyph {
 fn glyph_of(path: &Path) -> Glyph {
     use Standard::*;
     let id = intern_path(path);
+    if crate::remote::is_remote(id) {
+        // A pinned folder on a server or the built-in Drive: nothing on disk to read.
+        return customized_glyph(id, None, Glyph::Symbol("folder"));
+    }
     let standard = [
         (Applications, APPLICATIONS),
         (Desktop, Glyph::Symbol("menubar.dock.rectangle")),
@@ -835,14 +839,17 @@ pub(crate) fn groups() -> Vec<Group> {
             .retain(|row| !removed.iter().any(|gone| gone == row.id));
         for path in prefs::pinned(group.id).iter().map(PathBuf::from) {
             let id = intern_path(&path);
-            let folder = path.is_dir();
+            // A server folder stays while its server is away (after a restart, say): clicking it
+            // connects again.
+            let server = crate::remote::is_remote(id);
+            let folder = path.is_dir() || server;
             if !(folder || crate::smart::is_saved(id) && path.is_file())
                 || group.rows.iter().any(|row| row.id == id)
             {
                 continue;
             }
             group.rows.push(Row {
-                drops: folder,
+                drops: folder && (!server || crate::remote::is_connected(id)),
                 ..row(id, pinned_title(&path), glyph_of(&path))
             });
         }
@@ -997,6 +1004,13 @@ impl FinderDemo {
         cx: &mut Context<Self>,
     ) {
         match id.as_deref() {
+            Some(path)
+                if crate::remote::is_remote(path)
+                    && path != crate::remote::DRIVE_ROW
+                    && !crate::remote::is_connected(path) =>
+            {
+                self.reconnect_to(intern(path), window, cx)
+            }
             Some(path)
                 if path.starts_with('/')
                     || crate::locations::is_location(path)
@@ -1194,7 +1208,10 @@ impl FinderDemo {
         let folders: Vec<&'static str> = dropped
             .paths
             .iter()
-            .filter(|path| path.is_dir() || crate::smart::is_saved(&path.to_string_lossy()))
+            .filter(|path| {
+                let id = path.to_string_lossy();
+                path.is_dir() || crate::smart::is_saved(&id) || self.is_server_folder(&id)
+            })
             .map(|path| intern_path(path))
             .collect();
         if folders.is_empty() {
@@ -1232,6 +1249,15 @@ impl FinderDemo {
         self.store_rows(at);
         self.update_sidebar();
         reload_sidebars(cx);
+    }
+
+    /// A folder on a connected server or the built-in Google Drive, as listed.
+    fn is_server_folder(&self, id: &str) -> bool {
+        crate::remote::is_remote(id)
+            && (crate::drive::is_folder(Path::new(id))
+                || split_key(id)
+                    .and_then(|(dir, _)| self.remote_row(dir, id))
+                    .is_some_and(|row| row.opens.is_some()))
     }
 
     pub(crate) fn add_to_sidebar(&mut self, cx: &mut Context<Self>) {

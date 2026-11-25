@@ -115,6 +115,10 @@ pub(crate) fn is_remote(id: &str) -> bool {
     scheme(id).is_some()
 }
 
+pub(crate) fn is_connected(id: &str) -> bool {
+    connected(id).is_some()
+}
+
 pub(crate) fn is_prefix(text: &str) -> bool {
     scheme(text).is_some_and(|scheme| !text[scheme.len()..].contains('/'))
 }
@@ -438,6 +442,17 @@ fn first_line(text: &str) -> &str {
 }
 
 impl FinderDemo {
+    /// Opens a server folder kept in the sidebar whose server isn't connected (after a restart):
+    /// connects first, then shows the folder.
+    pub(crate) fn reconnect_to(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        if is_drive(id) {
+            return self.open_google_drive_at(Some(id), window, cx);
+        }
+        if let Some(address) = Address::parse(id) {
+            self.connect_sftp(address, split(id).0.to_owned(), window, cx);
+        }
+    }
+
     pub(crate) fn connect_sftp(
         &mut self,
         address: Address,

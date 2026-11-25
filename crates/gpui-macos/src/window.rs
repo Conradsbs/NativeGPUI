@@ -3908,6 +3908,15 @@ fn external_paths_from_event(dragging_info: *mut Object) -> Option<ExternalPaths
         }
     }
 
+    // Items the app names by its own id (files on a server, dragged out of a list) carry that
+    // id. Take it rather than the promise: fulfilling one here, as the drag merely enters the
+    // window, would download every dragged file and folder before anything is dropped.
+    if let Some(ids) = app_item_ids(pasteboard)
+        && !ids.is_empty()
+    {
+        return Some(ExternalPaths(ids));
+    }
+
     // Promise boards can also contain a not-yet-materialized file URL. Ask the
     // drag source to fulfill it before accepting that URL as an ordinary file.
     if let Some(paths) = promised_paths(dragging_info, pasteboard)
@@ -3982,6 +3991,28 @@ fn pasteboard_string(pasteboard: id, pasteboard_type: &str) -> Option<String> {
 fn pasteboard_has_type(pasteboard: id, pasteboard_type: &str) -> bool {
     let types: id = unsafe { msg_send![pasteboard, types] };
     types != nil && unsafe { msg_send![types, containsObject: ns_string(pasteboard_type)] }
+}
+
+/// Pasteboard types native_gpui's sidebar reads for items that are not local files.
+const APP_ITEM_TYPES: [&str; 2] = ["com.native-gpui.folder", "com.native-gpui.item"];
+
+fn app_item_ids(pasteboard: id) -> Option<SmallVec<[PathBuf; 2]>> {
+    if !APP_ITEM_TYPES.iter().any(|kind| pasteboard_has_type(pasteboard, kind)) {
+        return None;
+    }
+    let items: id = unsafe { msg_send![pasteboard, pasteboardItems] };
+    if items == nil {
+        return None;
+    }
+    let mut ids = SmallVec::new();
+    for item in unsafe { items.iter() } {
+        let named = APP_ITEM_TYPES.iter().find_map(|kind| {
+            let value: id = unsafe { msg_send![item, stringForType: ns_string(kind)] };
+            (value != nil).then(|| unsafe { string_from_ns(value) })
+        });
+        ids.push(PathBuf::from(named?));
+    }
+    Some(ids)
 }
 
 fn promised_paths(dragging_info: id, pasteboard: id) -> Option<SmallVec<[PathBuf; 2]>> {

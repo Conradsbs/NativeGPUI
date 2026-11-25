@@ -47,7 +47,9 @@ use self::diff::{SavedState, apply_diff, expand_groups, plan_diff, reveal};
 use self::dragdrop::{
     ROW_PASTEBOARD_TYPE, accept_row_drop, row_pasteboard_item, validate_row_drop,
 };
-pub use self::dragdrop::{drag_files, drag_files_deletable};
+pub use self::dragdrop::{
+    FOLDER_PASTEBOARD_TYPE, ITEM_PASTEBOARD_TYPE, drag_files, drag_files_deletable,
+};
 use self::model::{Model, Node};
 
 pub const BADGE_GAP: f64 = 6.0;
@@ -1596,7 +1598,11 @@ fn build(window: &mut Window, cx: &mut App, options: SidebarOptions) -> NativeSi
         OutlineSource::attach(mtm, shared.clone(), &outline, &menu)
     };
     unsafe { outline.setMenu(Some(&menu)) };
-    let mut dragged_types = vec![unsafe { NSPasteboardTypeFileURL }.retain()];
+    let mut dragged_types = vec![
+        unsafe { NSPasteboardTypeFileURL }.retain(),
+        ns_string!(dragdrop::ITEM_PASTEBOARD_TYPE).retain(),
+        ns_string!(dragdrop::FOLDER_PASTEBOARD_TYPE).retain(),
+    ];
     if options.reorderable {
         dragged_types.push(ns_string!(ROW_PASTEBOARD_TYPE).retain());
         outline.setDraggingSourceOperationMask_forLocal(NSDragOperation::Move, true);

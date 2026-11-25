@@ -20,6 +20,13 @@ use crate::bridge::appkit::gpui_view;
 
 pub(super) const ROW_PASTEBOARD_TYPE: &str = "com.native-gpui.sidebar-row";
 
+/// An item that is not a local file (a file on a server, say), named by the app's own id for it.
+/// It drops like a file: onto a folder row, the app moves or copies it there.
+pub const ITEM_PASTEBOARD_TYPE: &str = "com.native-gpui.item";
+
+/// The same for a folder, which can also be dropped between rows to pin it.
+pub const FOLDER_PASTEBOARD_TYPE: &str = "com.native-gpui.folder";
+
 const DRAG_ICON: f64 = 32.;
 
 fn dragged_key(info: &ProtocolObject<dyn NSDraggingInfo>) -> Option<u64> {
@@ -29,16 +36,30 @@ fn dragged_key(info: &ProtocolObject<dyn NSDraggingInfo>) -> Option<u64> {
     text.to_string().parse().ok()
 }
 
-fn dragged_paths(info: &ProtocolObject<dyn NSDraggingInfo>) -> Vec<PathBuf> {
+/// The dragged items, each with whether it is a folder. An app's own item id wins over the file
+/// URL: asking for the URL may make the source fetch the file, and a folder has none to give.
+fn dragged(info: &ProtocolObject<dyn NSDraggingInfo>) -> Vec<(PathBuf, bool)> {
     let Some(items) = info.draggingPasteboard().pasteboardItems() else {
         return Vec::new();
     };
+    let folder = ns_string!(FOLDER_PASTEBOARD_TYPE);
+    let item_type = ns_string!(ITEM_PASTEBOARD_TYPE);
     items
         .iter()
         .filter_map(|item| {
+            let types = item.types();
+            let has = |kind: &NSString| types.iter().any(|it| *it == *kind);
+            for (kind, is_folder) in [(folder, true), (item_type, false)] {
+                if has(kind) {
+                    let id = item.stringForType(kind)?;
+                    return Some((PathBuf::from(id.to_string()), is_folder));
+                }
+            }
             let text = item.stringForType(unsafe { NSPasteboardTypeFileURL })?;
             let url = NSURL::URLWithString(&text)?;
-            Some(PathBuf::from(url.path()?.to_string()))
+            let path = PathBuf::from(url.path()?.to_string());
+            let is_folder = path.is_dir();
+            Some((path, is_folder))
         })
         .collect()
 }
@@ -57,8 +78,8 @@ fn file_drop_target(
         .then_some((parent, at))
 }
 
-fn insertable(paths: &[PathBuf]) -> bool {
-    paths.iter().all(|path| path.is_dir())
+fn insertable(dragged: &[(PathBuf, bool)]) -> bool {
+    dragged.iter().all(|&(_, folder)| folder)
 }
 
 fn file_drop_row(shared: &Shared, item: Option<&AnyObject>) -> Option<u64> {
@@ -76,8 +97,8 @@ fn validate_file_drop(
     if shared.on_drop_paths.borrow().is_none() {
         return NSDragOperation::empty();
     }
-    let paths = dragged_paths(info);
-    if paths.is_empty() {
+    let dragged = dragged(info);
+    if dragged.is_empty() {
         return NSDragOperation::empty();
     }
     if let Some(key) = file_drop_row(shared, item) {
@@ -96,7 +117,7 @@ fn validate_file_drop(
             NSDragOperation::Copy
         };
     }
-    if !insertable(&paths) {
+    if !insertable(&dragged) {
         return NSDragOperation::empty();
     }
     let Some((group, at)) = file_drop_target(shared, outline, info, item, index) else {
@@ -113,14 +134,15 @@ fn accept_file_drop(
     item: Option<&AnyObject>,
     index: NSInteger,
 ) -> bool {
-    let paths = dragged_paths(info);
-    if paths.is_empty() {
+    let dragged = dragged(info);
+    if dragged.is_empty() {
         return false;
     }
     let onto = file_drop_row(shared, item);
-    if onto.is_none() && !insertable(&paths) {
+    if onto.is_none() && !insertable(&dragged) {
         return false;
     }
+    let paths = dragged.into_iter().map(|(path, _)| path).collect();
     let Some((group, at)) = onto
         .and_then(|key| {
             let model = shared.model.borrow();
