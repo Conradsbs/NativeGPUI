@@ -16,6 +16,7 @@ pub(crate) struct Request<'a> {
     pub(crate) url: &'a str,
     pub(crate) headers: &'a [(&'a str, &'a str)],
     pub(crate) body: Option<&'a [u8]>,
+    pub(crate) timeout: Option<f64>,
 }
 
 #[derive(Debug)]
@@ -45,7 +46,7 @@ impl Http {
             config.setHTTPCookieStorage(None);
             config.setURLCredentialStorage(None);
             config.setHTTPMaximumConnectionsPerHost(6);
-            config.setTimeoutIntervalForRequest(60.);
+            config.setTimeoutIntervalForRequest(25.);
             config.setWaitsForConnectivity(false);
             Http {
                 session: NSURLSession::sessionWithConfiguration(&config),
@@ -64,6 +65,9 @@ impl Http {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bad URL"))?;
         let ns = NSMutableURLRequest::requestWithURL(&url);
         ns.setHTTPMethod(&NSString::from_str(request.method));
+        if let Some(timeout) = request.timeout {
+            ns.setTimeoutInterval(timeout);
+        }
         for (name, value) in request.headers {
             ns.setValue_forHTTPHeaderField(Some(&NSString::from_str(value)), &NSString::from_str(name));
         }
@@ -102,8 +106,10 @@ unsafe fn answer(
         let kind = match error.code() {
             // NSURLErrorTimedOut
             -1001 => io::ErrorKind::TimedOut,
-            // Not connected, connection lost, host unreachable, DNS failure.
-            -1009 | -1005 | -1004 | -1003 => io::ErrorKind::NotConnected,
+            // Transient drops: connection lost, host unreachable, DNS glitch, TLS hiccup.
+            -1005 | -1004 | -1003 | -1200 => io::ErrorKind::ConnectionReset,
+            // Offline / data not allowed: fail fast rather than sleeping through retries.
+            -1009 | -1020 => io::ErrorKind::NotConnected,
             _ => io::ErrorKind::Other,
         };
         return Err(io::Error::new(kind, error.localizedDescription().to_string()));

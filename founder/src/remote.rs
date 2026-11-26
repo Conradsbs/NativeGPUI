@@ -8,9 +8,11 @@ mod promise;
 
 pub(crate) use self::ahead::leave;
 pub(crate) use self::backend::Remote;
-pub(crate) use self::drive::{DRIVE_ROW, drive_account, drive_item, drive_root, is_drive};
+pub(crate) use self::drive::{
+    DRIVE_ROW, drive_account, drive_item, drive_root, is_drive, is_drive_connecting,
+};
 pub(crate) use self::jobs::{Ended, Jobs, cached};
-pub(crate) use self::listings::forget_listings;
+pub(crate) use self::listings::{forget_listing, forget_listings};
 pub(crate) use self::preview::{cached_copy, whole_copy};
 pub(crate) use self::promise::{cache, file_provider, prefetch};
 

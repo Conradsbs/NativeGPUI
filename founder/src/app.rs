@@ -56,7 +56,10 @@ thread_local! {
 /// A share that stopped answering stalls whoever asks the sidebar's rows, so no window waits.
 pub(crate) fn ask_sidebar() -> Receiver<Vec<sidebar::Group>> {
     let (sent, answer) = std::sync::mpsc::channel();
-    std::thread::spawn(move || sent.send(sidebar::groups()).ok());
+    std::thread::spawn(move || {
+        sent.send(objc2::rc::autoreleasepool(|_| sidebar::groups()))
+            .ok();
+    });
     answer
 }
 
@@ -205,6 +208,8 @@ pub(crate) struct FinderDemo {
     /// The split opening: when it began and the right pane's share it moves
     /// from and to.
     pub(crate) split_anim: Option<(Instant, f32, f32)>,
+    /// True while the user is actively dragging the center split divider.
+    pub(crate) split_dragging: bool,
     /// A split pane's width, from the window's last layout.
     pub(crate) pane_room: Cell<f32>,
     /// This side's tabs (the folders they show) and the one showing.
@@ -228,6 +233,7 @@ pub(crate) struct FinderDemo {
 
 impl FinderDemo {
     pub(crate) fn new(start: &'static str, cx: &mut Context<Self>) -> Self {
+        let gen = sidebar::sidebar_gen();
         let answer = EARLY_SIDEBAR.take().unwrap_or_else(ask_sidebar);
         let groups = match answer.try_recv() {
             Ok(groups) => {
@@ -244,6 +250,9 @@ impl FinderDemo {
                             Err(TryRecvError::Disconnected) => return,
                         }
                     };
+                    if sidebar::sidebar_gen() != gen {
+                        return;
+                    }
                     this.update(cx, |this, cx| {
                         this.sidebar_took(groups);
                         cx.notify();
@@ -407,6 +416,7 @@ impl FinderDemo {
             sidebar_shown: Cell::new(None),
             pane_top: Cell::new(Pixels::ZERO),
             split_anim: None,
+            split_dragging: false,
             pane_room: Cell::new(0.),
             pane_tabs: Vec::new(),
             pane_tab: 0,

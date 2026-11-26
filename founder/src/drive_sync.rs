@@ -816,6 +816,16 @@ fn schedule_banner_expiry() {
 
 /// Extracts `~/Library/CloudStorage/GoogleDrive-<account>` from any path inside Google Drive.
 pub(crate) fn drive_root_of(path: &Path) -> Option<PathBuf> {
+    // O(1) fast path: skip allocating/walking path components for non-Drive paths.
+    if let Some(text) = path.to_str() {
+        let needle = "/Library/CloudStorage/GoogleDrive-";
+        let pos = text.find(needle)?;
+        let after = pos + "/Library/CloudStorage/".len();
+        let end = text[after..]
+            .find('/')
+            .map_or(text.len(), |slash| after + slash);
+        return Some(PathBuf::from(&text[..end]));
+    }
     let mut root = PathBuf::new();
     let mut saw_cloud_storage = false;
     for comp in path.components() {

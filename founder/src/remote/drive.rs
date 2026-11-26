@@ -16,7 +16,8 @@ use gpui::{AppContext as _, Context, Window};
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{NSAlert, NSModalResponse, NSWindow};
-use objc2_foundation::NSString;
+use objc2_foundation::{NSRunLoop, NSString};
+use parking_lot::Mutex;
 
 use super::{Connected, DRIVE_SCHEME, Remote, SERVERS, Then, connected, split};
 use crate::app::FinderDemo;
@@ -24,6 +25,13 @@ use crate::data::{Row, intern};
 
 /// The sidebar row's id while no Drive is connected: clicking it connects or signs in.
 pub(crate) const DRIVE_ROW: &str = DRIVE_SCHEME;
+
+static CONNECTING: AtomicBool = AtomicBool::new(false);
+static PENDING_TARGET: Mutex<Option<&'static str>> = Mutex::new(None);
+
+pub(crate) fn is_drive_connecting() -> bool {
+    CONNECTING.load(Ordering::Acquire)
+}
 
 /// The OAuth client registered for cbx finder ("Desktop app" type), baked in at build time
 /// (bundle.sh reads it from ~/.config/cbx-finder/google-oauth.env) so it stays out of the repo.
@@ -171,14 +179,31 @@ fn end_waiting() {
     }
 }
 
-fn complain(message: &str, detail: &str) {
+fn complain(parent: Option<Retained<NSWindow>>, message: &str, detail: &str) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
     let alert = NSAlert::new(mtm);
     alert.setMessageText(&NSString::from_str(message));
     alert.setInformativeText(&NSString::from_str(detail));
-    alert.runModal();
+    if let Some(parent) = parent {
+        let done = RcBlock::new(|_: NSModalResponse| {});
+        alert.beginSheetModalForWindow_completionHandler(&parent, Some(&done));
+    } else {
+        // Defer modal loop outside GPUI's borrow of the app to prevent re-entrant RefCell panics.
+        let message = message.to_owned();
+        let detail = detail.to_owned();
+        let run = RcBlock::new(move || {
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            let alert = NSAlert::new(mtm);
+            alert.setMessageText(&NSString::from_str(&message));
+            alert.setInformativeText(&NSString::from_str(&detail));
+            alert.runModal();
+        });
+        unsafe { NSRunLoop::mainRunLoop().performBlock(&run) };
+    }
 }
 
 impl FinderDemo {
@@ -205,13 +230,22 @@ impl FinderDemo {
         }
         if client().id.is_empty() {
             complain(
+                crate::frame::ns_window(window),
                 "Google Drive isn\u{2019}t set up in this build.",
                 "It has no Google sign-in client.",
             );
             return;
         }
+        // Coalesce repeated clicks while already connecting or waiting on browser sign-in.
+        *PENDING_TARGET.lock() = into;
+        if CONNECTING.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.update_sidebar();
+        cx.notify();
         let handle = window.window_handle();
         let parent = crate::frame::ns_window(window);
+        let complain_parent = parent.clone();
         cx.spawn(async move |this, cx| {
             let background = cx.background_executor().clone();
             let kept = background.spawn(async move { connect_kept(client()) }).await;
@@ -229,20 +263,34 @@ impl FinderDemo {
                 }
                 Err(error) => Err(error),
             };
+            CONNECTING.store(false, Ordering::Release);
+            let wanted = PENDING_TARGET.lock().take().or(into);
             match connected {
                 Ok(root) => {
                     // A pinned folder of another account than the one signed in opens My Drive.
-                    let path = into.filter(|into| super::connected(into).is_some()).unwrap_or(root);
+                    let path = wanted
+                        .filter(|into| super::connected(into).is_some())
+                        .unwrap_or(root);
                     crate::data::mounts_changed();
+                    cx.update(crate::chrome::sidebar::reload_sidebars);
                     cx.update_window(handle, |_, window, cx| {
                         this.update(cx, |this, cx| this.go(path, window, cx))
                     })
                     .ok();
                 }
-                Err(Error::Cancelled) => {}
+                Err(Error::Cancelled) => {
+                    cx.update(crate::chrome::sidebar::reload_sidebars);
+                }
                 Err(error) => {
+                    cx.update(crate::chrome::sidebar::reload_sidebars);
                     let detail = error.to_string();
-                    cx.update(|_| complain("Couldn\u{2019}t connect to Google Drive.", &detail));
+                    cx.update(|_| {
+                        complain(
+                            complain_parent,
+                            "Couldn\u{2019}t connect to Google Drive.",
+                            &detail,
+                        )
+                    });
                 }
             }
         })

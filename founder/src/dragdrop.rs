@@ -40,9 +40,6 @@ pub(crate) struct RowDrag {
     pub(crate) from: WeakEntity<FinderDemo>,
 }
 
-/// Marker for the split view's divider drag; carries no files.
-pub(crate) struct SplitDrag;
-
 pub(crate) trait Grabbed: 'static {
     fn source(&self) -> Option<&WeakEntity<FinderDemo>> {
         None

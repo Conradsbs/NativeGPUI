@@ -3,8 +3,8 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, Context, Div, DragMoveEvent, MouseButton, Pixels, Render, Stateful, WeakEntity,
-    Window, div, prelude::*, px, relative,
+    AnyElement, App, Context, DispatchPhase, Div, MouseButton, MouseMoveEvent, MouseUpEvent,
+    Pixels, Render, Stateful, WeakEntity, Window, canvas, div, prelude::*, px, relative,
 };
 use native_gpui::sidebar::SidebarMetrics;
 use native_gpui::{NativeScrollBars, native_root, native_rule, native_scroll_bars, tokens};
@@ -16,7 +16,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use crate::app::{FinderDemo, LIST_CONTEXT};
 use crate::chrome::path_bar::PATH_H;
 use crate::chrome::surface::{band_edge, toolbar_rule};
-use crate::dragdrop::{RowDrag, SplitDrag};
+use crate::dragdrop::RowDrag;
 use crate::menus::{self, ZoomIn, ZoomOut};
 use crate::palette::Palette;
 use crate::preview::{LIST_MIN_W, RESIZE_EDGE};
@@ -50,7 +50,9 @@ impl Render for FinderDemo {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         crate::latency::drawn(window, self.folders.get(self.here()).map_or(0, |folder| folder.rows.len()));
         // Folders, tabs, views and sizes change through a new frame.
-        crate::keep::touch(cx);
+        if !self.split_dragging {
+            crate::keep::touch(cx);
+        }
         if self.in_pane {
             return self.render_pane(window, cx);
         }
@@ -111,17 +113,19 @@ impl Render for FinderDemo {
                 std::process::exit(0);
             }
         }
-        self.sync_window_min();
-        self.sync_stats(cx);
-        self.sync_sidebar();
-        crate::drive_sync::watch_path(std::path::Path::new(self.here()));
-        let drive_bucket = crate::drive_sync::sidebar_progress_bucket();
-        if self.drive_sidebar_bucket != drive_bucket {
-            self.drive_sidebar_bucket = drive_bucket;
-            self.update_sidebar();
-        }
-        if crate::drive_sync::is_active() {
-            window.request_animation_frame();
+        if !self.split_dragging {
+            self.sync_window_min();
+            self.sync_stats(cx);
+            self.sync_sidebar();
+            crate::drive_sync::watch_path(std::path::Path::new(self.here()));
+            let drive_bucket = crate::drive_sync::sidebar_progress_bucket();
+            if self.drive_sidebar_bucket != drive_bucket {
+                self.drive_sidebar_bucket = drive_bucket;
+                self.update_sidebar();
+            }
+            if crate::drive_sync::is_active() {
+                window.request_animation_frame();
+            }
         }
         self.shown_hero.set(None);
         self.sync_preview_window(window, cx);
@@ -145,34 +149,30 @@ impl Render for FinderDemo {
         crate::icons::draw_wanted(&cx.entity(), cx);
         let split = self.peer.is_some();
         let path_bar = (self.path_bar_shown && !airdrop && !split).then(|| self.path_bar(&palette, cx));
-        // A split window is one view: one path, pathname and status bar for
-        // it, all describing the pane used last.
-        let shared_path_bar = (self.path_bar_shown && split).then(|| match &active {
-            Some(peer) => peer.update(cx, |peer, cx| {
-                let palette = Palette::new(peer.list_focused);
-                (!peer.airdrop_shown()).then(|| peer.path_bar(&palette, cx))
-            }),
-            None => (!airdrop).then(|| self.path_bar(&palette, cx)),
-        }).flatten();
         // Like Finder's, they sit beside the sidebar, never beneath its glass.
         let bar_inset = metrics.left;
         let bar_width = window.viewport_size().width - metrics.right - bar_inset;
         let drive_upload_bar = crate::chrome::drive_banner::drive_upload_banner(bar_width);
-        let status_bar = if self.status_bar_shown {
-            Some(match &active {
-                Some(peer) => peer.update(cx, |peer, cx| peer.status_bar(bar_width, cx)),
-                None => self.status_bar(bar_width, cx),
-            })
-        } else {
-            None
-        };
-        let pathname_bar = if self.pathname_bar_shown {
-            Some(match &active {
-                Some(peer) => peer.update(cx, |peer, cx| peer.pathname_bar(cx)),
-                None => self.pathname_bar(cx),
-            })
-        } else {
-            None
+        // A split window is one view: one path, pathname and status bar for
+        // it, all describing the pane used last — build all three in one peer update.
+        let (shared_path_bar, status_bar, pathname_bar) = match &active {
+            Some(peer) => peer.update(cx, |peer, cx| {
+                let shared_path = (self.path_bar_shown && split).then(|| {
+                    let palette = Palette::new(peer.list_focused);
+                    (!peer.airdrop_shown()).then(|| peer.path_bar(&palette, cx))
+                }).flatten();
+                let status = self
+                    .status_bar_shown
+                    .then(|| peer.status_bar(bar_width, cx));
+                let pathname = self.pathname_bar_shown.then(|| peer.pathname_bar(cx));
+                (shared_path, status, pathname)
+            }),
+            None => (
+                (self.path_bar_shown && split && !airdrop).then(|| self.path_bar(&palette, cx)),
+                self.status_bar_shown
+                    .then(|| self.status_bar(bar_width, cx)),
+                self.pathname_bar_shown.then(|| self.pathname_bar(cx)),
+            ),
         };
         let list_view = self.view == LIST_VIEW && !airdrop;
         let body = match self.view {
@@ -190,8 +190,10 @@ impl Render for FinderDemo {
             .save_sheet
             .as_deref()
             .map(|name| self.save_sheet(name, cx));
-        self.pump(window, cx);
-        self.sync_quick_look(window, cx);
+        if !self.split_dragging {
+            self.pump(window, cx);
+            self.sync_quick_look(window, cx);
+        }
         if let Some((began, from, to)) = self.split_anim {
             let t = (began.elapsed().as_secs_f32() / SPLIT_SECS).min(1.);
             let eased = 1. - (1. - t).powi(3);
@@ -206,12 +208,17 @@ impl Render for FinderDemo {
         let peer = self.peer.clone();
         let tab_drop = self.tab_drop_zone(f32::from(metrics.top), cx);
         let left_active = active.is_none();
+        let split_inner = f32::from(viewport.width - metrics.left - metrics.right);
+        let peer_w = if peer.is_some() {
+            (split_inner * self.peer_frac).round().max(0.)
+        } else {
+            0.
+        };
+        let left_w = (split_inner - peer_w).max(0.);
         let strip = self.tab_strip_shown().then(|| {
-            let inner = f32::from(viewport.width - metrics.left - metrics.right);
-            let share = if peer.is_some() { 1. - self.peer_frac } else { 1. };
             (
                 list_view,
-                self.tab_strip(inner * share, left_active, cx),
+                self.tab_strip(left_w, left_active, cx),
             )
         });
         let left_drop_ring = self.pane_drop_hover.then(|| {
@@ -226,7 +233,6 @@ impl Render for FinderDemo {
                 .rounded(px(8.))
         });
         let strip_top = metrics.top - px(crate::chrome::pane_tabs::STRIP_H);
-        let split_inner = f32::from(viewport.width - metrics.left - metrics.right);
         // One toolbar edge across both panes: AppKit gives its pocket to one
         // scroll view, so two would meet in a hard line at the divider. It
         // comes first so the panes' headers and tabs stay above it.
@@ -254,7 +260,7 @@ impl Render for FinderDemo {
             if header == peer_header {
                 return div().absolute().top_0().left(start).w(end - start).h(viewport.height).child(edge(owner, header));
             }
-            let divider = metrics.left + px(split_inner * (1. - self.peer_frac));
+            let divider = metrics.left + px(left_w);
             div()
                 .absolute()
                 .top_0()
@@ -312,7 +318,6 @@ impl Render for FinderDemo {
                                 .flex()
                                 .when(self.view != ICON_VIEW, |row| row.overflow_hidden())
                                 .when(!list_view, |row| row.pl(metrics.left))
-                                .on_drag_move(cx.listener(Self::split_drag_moved))
                                 .child(
                                     // Keep the left pane's focus and input handlers beside `peer`,
                                     // never wrapping it: events in the right pane must not bubble
@@ -371,15 +376,46 @@ impl Render for FinderDemo {
                                         .children(save_sheet),
                                 )
                                 .children(peer.map(|peer| {
+                                    let host = cx.entity();
                                     div()
                                         .id("ng.finder.pane")
-                                        // A share of the list's own width: list
-                                        // view's row also runs under the sidebar.
-                                        .w(px(split_inner * self.peer_frac))
+                                        // Exact integer pixel width matching left_w and render_pane.
+                                        .w(px(peer_w))
                                         .h_full()
                                         .overflow_hidden()
                                         .flex()
-                                        .child(self.split_divider(metrics.top))
+                                        .child(canvas(
+                                            |_, _, _| (),
+                                            move |_, _, window, _| {
+                                                let moved = host.clone();
+                                                window.on_mouse_event(
+                                                    move |event: &MouseMoveEvent, phase, _, cx| {
+                                                        if phase == DispatchPhase::Capture {
+                                                            moved.update(cx, |demo, cx| {
+                                                                if demo.split_dragging {
+                                                                    demo.on_split_drag(
+                                                                        f32::from(event.position.x),
+                                                                        cx,
+                                                                    );
+                                                                }
+                                                            });
+                                                        }
+                                                    },
+                                                );
+                                                window.on_mouse_event(
+                                                    move |_: &MouseUpEvent, phase, _, cx| {
+                                                        if phase == DispatchPhase::Capture {
+                                                            host.update(cx, |demo, cx| {
+                                                                if demo.split_dragging {
+                                                                    demo.end_split_drag(cx);
+                                                                }
+                                                            });
+                                                        }
+                                                    },
+                                                );
+                                            },
+                                        ))
+                                        .child(self.split_divider(metrics.top, cx))
                                         .child(div().flex_1().h_full().child(peer))
                                 })),
                         ),
@@ -397,14 +433,6 @@ impl Render for FinderDemo {
         .hide_traffic_lights();
         trace_frame(self, began);
         root.into_any_element()
-    }
-}
-
-struct SplitGhost;
-
-impl Render for SplitGhost {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().w(px(2.)).h_full()
     }
 }
 
@@ -446,8 +474,8 @@ impl FinderDemo {
         });
     }
 
-    fn scroll_bars(&self) -> Option<NativeScrollBars> {
-        let bars = native_scroll_bars("ng.finder.scroll_bars");
+    fn scroll_bars(&self, pane_id: usize) -> Option<NativeScrollBars> {
+        let bars = native_scroll_bars(("ng.finder.scroll_bars", pane_id));
         match self.view {
             LIST_VIEW => Some(
                 bars.vertical(&self.scroll.0.borrow().base_handle)
@@ -536,6 +564,7 @@ impl FinderDemo {
                     .pl(metrics.left),
             )
         };
+        let pane_id = cx.entity_id().as_u64() as usize;
         let icons = self.view == ICON_VIEW;
         let soft = self.soft_edge();
         let surface = div()
@@ -552,7 +581,7 @@ impl FinderDemo {
             })
             .child(if banded {
                 scroll_sideways(
-                    div().id("ng.finder.hscroll").size_full(),
+                    div().id(("ng.finder.hscroll", pane_id)).size_full(),
                     div().flex().flex_col().child(rows),
                     true,
                     cx,
@@ -603,7 +632,7 @@ impl FinderDemo {
                         .left(if banded { metrics.left } else { px(0.) })
                         .right_0()
                         .h(px(0.5))
-                        .child(native_rule("ng.finder.toolbar.rule")),
+                        .child(native_rule(("ng.finder.toolbar.rule", pane_id))),
                 )
             })
             .when(header_ruled, |column| {
@@ -614,7 +643,7 @@ impl FinderDemo {
                         .left(metrics.left)
                         .right_0()
                         .h(px(0.5))
-                        .child(native_rule("ng.finder.header.rule")),
+                        .child(native_rule(("ng.finder.header.rule", pane_id))),
                 )
             })
             .children(search_bars.map(|(scope, criteria)| {
@@ -642,7 +671,7 @@ impl FinderDemo {
             .children(headers.map(|headers| {
                 scroll_sideways(
                     div()
-                        .id("ng.finder.hscroll.header")
+                        .id(("ng.finder.hscroll.header", pane_id))
                         .absolute()
                         .top(top)
                         .left_0()
@@ -653,7 +682,7 @@ impl FinderDemo {
                     cx,
                 )
             }))
-            .children(self.scroll_bars().map(|bars| {
+            .children(self.scroll_bars(pane_id).map(|bars| {
                 div()
                     .absolute()
                     .top(top + header_h)
@@ -670,10 +699,9 @@ impl FinderDemo {
             .into_any_element()
     }
 
-    /// Draggable edge between the panes; the drag lands in `split_drag_moved`.
-    /// The line starts under the toolbar, which spans both panes.
-    /// An invisible grab strip: the panes' own edges divide them, no line.
-    fn split_divider(&self, top: Pixels) -> impl IntoElement {
+    /// Draggable edge between the panes: direct mouse capture (zero drag-ghost
+    /// or drop-zone hit-testing overhead) so resizing tracks the cursor at 120Hz.
+    fn split_divider(&self, top: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
         // One clear line parts the two sides, from their tabs down to the
         // bars at the bottom; the whole strip around it drags the split.
         let strip_top = top - px(crate::chrome::pane_tabs::STRIP_H);
@@ -685,7 +713,18 @@ impl FinderDemo {
             .pt(top)
             .flex_none()
             .cursor_ew_resize()
-            .on_drag(SplitDrag, |_, _, _, cx| cx.new(|_| SplitGhost))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.split_anim = None;
+                    this.split_dragging = true;
+                    cx.notify();
+                    if let Some(peer) = this.peer.clone() {
+                        peer.update(cx, |_, cx| cx.notify());
+                    }
+                }),
+            )
             .child(
                 div()
                     .absolute()
@@ -700,21 +739,44 @@ impl FinderDemo {
             )
     }
 
-    fn split_drag_moved(
-        &mut self,
-        event: &DragMoveEvent<SplitDrag>,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        // The right pane's share of the list's width, which in list view
-        // doesn't include the strip under the sidebar that the row does.
+    pub(crate) fn is_split_dragging(&self, cx: &App) -> bool {
+        if self.in_pane {
+            self.above
+                .as_ref()
+                .and_then(WeakEntity::upgrade)
+                .is_some_and(|host| host.read(cx).split_dragging)
+        } else {
+            self.split_dragging
+        }
+    }
+
+    fn on_split_drag(&mut self, pos_x: f32, cx: &mut Context<Self>) {
         let metrics = self.sidebar_metrics();
-        let inner = f32::from(self.viewport.width - metrics.left - metrics.right);
-        let right = f32::from(event.bounds.origin.x + event.bounds.size.width);
-        let frac = ((right - f32::from(event.event.position.x)) / inner).clamp(0.2, 0.8);
-        if frac != self.peer_frac {
+        let right = f32::from(self.viewport.width - metrics.right);
+        let inner = right - f32::from(metrics.left);
+        if inner <= 1. {
+            return;
+        }
+        let px_right = (right - pos_x).round();
+        let frac = (px_right / inner).clamp(0.2, 0.8);
+        let prev_w = (inner * self.peer_frac).round();
+        let next_w = (inner * frac).round();
+        if prev_w != next_w {
             self.peer_frac = frac;
             cx.notify();
+            // Notify the right pane on the exact same frame so both sides stay locked to the divider.
+            if let Some(peer) = self.peer.clone() {
+                peer.update(cx, |_, cx| cx.notify());
+            }
+        }
+    }
+
+    fn end_split_drag(&mut self, cx: &mut Context<Self>) {
+        self.split_dragging = false;
+        crate::keep::touch(cx);
+        cx.notify();
+        if let Some(peer) = self.peer.clone() {
+            peer.update(cx, |_, cx| cx.notify());
         }
     }
 
@@ -725,20 +787,24 @@ impl FinderDemo {
         self.scale = window.scale_factor();
         self.viewport = window.viewport_size();
         self.list_focused = self.focus.is_focused(window) && window.is_window_active();
+        let mut dragging_split = false;
         if let Some(host) = self.above.as_ref().and_then(WeakEntity::upgrade) {
             let host = host.read(cx);
+            dragging_split = host.split_dragging;
             let metrics = host.sidebar_metrics();
             let inner = f32::from(self.viewport.width - metrics.left - metrics.right);
-            self.list_room = inner * host.split_target() - SPLIT_HIT;
+            self.list_room = ((inner * host.split_target()).round() - SPLIT_HIT).max(0.);
             self.pane_room.set(self.list_room);
             self.pane_top.set(metrics.top);
         }
         self.pane_h = f32::from(self.viewport.height) - RESIZE_EDGE;
         self.fit_name_column();
-        self.sync_stats(cx);
-        crate::drive_sync::watch_path(std::path::Path::new(self.here()));
-        if crate::drive_sync::is_active() {
-            window.request_animation_frame();
+        if !dragging_split {
+            self.sync_stats(cx);
+            crate::drive_sync::watch_path(std::path::Path::new(self.here()));
+            if crate::drive_sync::is_active() {
+                window.request_animation_frame();
+            }
         }
         self.shown_hero.set(None);
         self.spring_tick(window, cx);
@@ -772,12 +838,10 @@ impl FinderDemo {
         if self.is_active_pane(window, cx) && window.is_window_active() {
             crate::shared_selection::report(self.here(), self.selected.rev(), || self.paths());
         }
-        self.pump(window, cx);
-        self.sync_quick_look(window, cx);
-        self.sync_preview_window(window, cx);
-        crate::drive_sync::watch_path(std::path::Path::new(self.here()));
-        if crate::drive_sync::is_active() {
-            window.request_animation_frame();
+        if !dragging_split {
+            self.pump(window, cx);
+            self.sync_quick_look(window, cx);
+            self.sync_preview_window(window, cx);
         }
 
         // The pane sits under the window's toolbar like the left one; the
@@ -786,7 +850,7 @@ impl FinderDemo {
         let palette = Palette::new(self.list_focused);
         let family = tokens::text_font_family(cx).unwrap_or_else(tokens::system_font_family);
         let airdrop = self.airdrop_shown();
-        crate::icons::draw_wanted(&cx.entity(), cx);
+        crate::icons::start_wanted(&cx.entity(), cx);
         let list_view = self.view == LIST_VIEW && !airdrop;
         let body = match self.view {
             _ if airdrop => self.airdrop_body(cx),

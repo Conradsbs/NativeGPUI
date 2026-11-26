@@ -197,6 +197,8 @@ struct Look {
 }
 
 struct Marks {
+    pane_id: u64,
+    live_resize: bool,
     selected: Arc<HashSet<SharedString>>,
     expanded: Arc<HashSet<SharedString>>,
     renaming: Option<SharedString>,
@@ -220,7 +222,12 @@ struct Run {
     join: Option<Hsla>,
 }
 
+fn pane_slot(pane: u64, slot: usize) -> usize {
+    (((pane & 0xFFFF_FFFF) << 24) | ((slot as u64) & 0x00FF_FFFF)) as usize
+}
+
 struct Drawn {
+    pane_id: u64,
     line: Line,
     at: usize,
     run: Run,
@@ -480,7 +487,11 @@ impl FinderDemo {
             day: today(),
             minute: minute_tick(),
         });
+        let pane_id = cx.entity_id().as_u64();
+        let live_resize = self.is_split_dragging(cx) || self.header_drag.is_some();
         let marks = Marks {
+            pane_id,
+            live_resize,
             selected: self.selected.snapshot(),
             expanded: self.expanded.snapshot(),
             renaming: self.renaming.clone(),
@@ -511,43 +522,49 @@ impl FinderDemo {
         // The count and the rows it indexes come from one read: a second read can be shorter.
         let (tails, trim) = pad_rows(LIST_END_GAP, look.row_h);
         let items = pads + count + tails;
-        let seen = (self.seen_items(&self.scroll, look.row_h, items))
-            .filter_map(|index| index.checked_sub(pads).filter(|at| *at < count))
-            .filter_map(|at| slot_line(&slots, at));
-        self.report_scene(cx, self.here(), &lines, seen, icon, self.previews.list);
-        let list = uniform_list("ng.finder.list", items, move |range, window, cx| {
-            let selected = |index: usize| {
-                index
-                    .checked_sub(pads)
-                    .and_then(|at| slot_line(&slots, at))
-                    .and_then(|at| lines.get(at))
-                    .is_some_and(|line| marks.selected.contains(&line.key))
-            };
-            range
-                .map(|index| {
-                    let Some(at) = index.checked_sub(pads).filter(|at| *at < count) else {
-                        return div()
-                            .id(("ng.finder.pad", index))
-                            .h(px(look.row_h))
-                            .w_full()
-                            .into_any_element();
-                    };
-                    let at = match slots.as_ref().map(|slots| &slots[at]) {
-                        Some(Slot::Header(title)) => {
-                            return group_title(title.clone(), &look).into_any_element();
-                        }
-                        Some(Slot::Row(at)) => *at,
-                        None => at,
-                    };
-                    let run = Run {
-                        above: index.checked_sub(1).is_some_and(&selected),
-                        join: selected(index + 1).then_some(look.selection_join),
-                    };
-                    row(&lines[at], at, run, &look, &marks, window, cx)
-                })
-                .map(|row| shifted(row, px(stretch)))
-                .collect::<Vec<_>>()
-        })
+        if !live_resize {
+            let seen = (self.seen_items(&self.scroll, look.row_h, items))
+                .filter_map(|index| index.checked_sub(pads).filter(|at| *at < count))
+                .filter_map(|at| slot_line(&slots, at));
+            self.report_scene(cx, self.here(), &lines, seen, icon, self.previews.list);
+        }
+        let list = uniform_list(
+            ("ng.finder.list", pane_id as usize),
+            items,
+            move |range, window, cx| {
+                let selected = |index: usize| {
+                    index
+                        .checked_sub(pads)
+                        .and_then(|at| slot_line(&slots, at))
+                        .and_then(|at| lines.get(at))
+                        .is_some_and(|line| marks.selected.contains(&line.key))
+                };
+                range
+                    .map(|index| {
+                        let Some(at) = index.checked_sub(pads).filter(|at| *at < count) else {
+                            return div()
+                                .id(("ng.finder.pad", pane_slot(pane_id, index)))
+                                .h(px(look.row_h))
+                                .w_full()
+                                .into_any_element();
+                        };
+                        let at = match slots.as_ref().map(|slots| &slots[at]) {
+                            Some(Slot::Header(title)) => {
+                                return group_title(title.clone(), &look).into_any_element();
+                            }
+                            Some(Slot::Row(at)) => *at,
+                            None => at,
+                        };
+                        let run = Run {
+                            above: index.checked_sub(1).is_some_and(&selected),
+                            join: selected(index + 1).then_some(look.selection_join),
+                        };
+                        row(&lines[at], at, run, &look, &marks, window, cx)
+                    })
+                    .map(|row| shifted(row, px(stretch)))
+                    .collect::<Vec<_>>()
+            },
+        )
         .flex_1()
         .track_scroll(&self.scroll)
         .on_scroll_wheel(stretching(
@@ -569,7 +586,7 @@ impl FinderDemo {
             .mt(px(-lift))
             .mb(px(-trim))
             .child(rows_menu(
-                "ng.finder.list.menu",
+                ("ng.finder.list.menu", pane_id as usize),
                 cx.entity().downgrade(),
                 hit,
                 axis_locked(list),
@@ -685,7 +702,7 @@ fn twist(drawn: &Drawn) -> Stateful<Div> {
     let key = line.key.clone();
     let this = drawn.this.clone();
     div()
-        .id(("ng.finder.twist", at))
+        .id(("ng.finder.twist", pane_slot(drawn.pane_id, at)))
         .absolute()
         .top_0()
         .left(px(indent(line) - TWIST_W))
@@ -728,6 +745,7 @@ fn name_cell(drawn: &Drawn, rename: Option<AnyElement>) -> Div {
         .w(px(look.name_w))
         .flex_none()
         .h_full()
+        .pr(px(CELL_TRAIL))
         .flex()
         .items_center()
         .overflow_hidden()
@@ -748,8 +766,12 @@ fn name_cell(drawn: &Drawn, rename: Option<AnyElement>) -> Div {
                     .when_some(drawn.dim(), |label, dim| label.text_color(dim))
                     .child(stem);
                 if drawn.clipped {
-                    native_tooltip("ng.finder.name.tip", line.row.display.clone(), label)
-                        .into_any_element()
+                    native_tooltip(
+                        ("ng.finder.name.tip", pane_slot(drawn.pane_id, drawn.at)),
+                        line.row.display.clone(),
+                        label,
+                    )
+                    .into_any_element()
                 } else {
                     label.into_any_element()
                 }
@@ -758,6 +780,9 @@ fn name_cell(drawn: &Drawn, rename: Option<AnyElement>) -> Div {
         .children(ext_pill)
         .children(tag_dots(&drawn.tags).map(|dots| div().ml(px(TAG_DOTS_GAP)).child(dots)))
         .map(|name| {
+            let show_drive_qa = drawn.in_drive
+                && !is_renaming
+                && (drawn.hovered_drive || drawn.selected || drawn.drive_feedback.is_some());
             if let Some(upload) = crate::drive_sync::file_state_for(&line.key) {
                 name.child(div().flex_1()).child(
                     div()
@@ -768,18 +793,18 @@ fn name_cell(drawn: &Drawn, rename: Option<AnyElement>) -> Div {
                             true,
                         )),
                 )
-            } else if drawn.in_drive && !is_renaming {
+            } else if show_drive_qa {
                 name.child(div().flex_1()).child(
                     div()
                         .pl(px(6.))
                         .pr(px(CELL_TRAIL))
                         .child(crate::chrome::drive_banner::drive_quick_actions(
+                            drawn.pane_id,
                             drawn.at,
                             line.key.clone(),
                             line.row.opens.is_some(),
                             line.row.dataless,
                             drawn.lit(),
-                            drawn.hovered_drive || drawn.selected,
                             drawn.drive_feedback,
                             drawn.this.clone(),
                         )),
@@ -1389,7 +1414,7 @@ fn detail_cell(spec: &ColumnSpec, drawn: &Drawn, detail: Hsla) -> Div {
                 column if column.dated() => match line.row.date(column) {
                     Some(at) => {
                         let tag_text = tag_font_size(look.text);
-                        let room = (spec.width - CELL_PAD - CELL_TRAIL - 2. * TAG_PAD_X).max(24.);
+                        let room = (spec.width - CELL_PAD - CELL_TRAIL - 2. * TAG_PAD_X - 2.).max(24.);
                         let style = date_style(room, tag_text, look.relative);
                         let text = list_date(at, style, look.relative);
                         let colors = date_pair(at, look.day, look.dark);
@@ -1519,7 +1544,13 @@ fn row(
         .1
         .map_or(0., |ext| ext_badge_w(ext.len(), look.text));
     let in_drive = crate::drive::has_row_actions(std::path::Path::new(line.key.as_ref()));
-    let drive_qa_w = if in_drive {
+    let hovered_drive = in_drive && marks.hovered_drive.as_ref() == Some(&line.key);
+    let drive_feedback = marks
+        .drive_feedback
+        .as_ref()
+        .and_then(|(key, kind)| (key == &line.key).then_some(*kind));
+    let show_drive_qa = in_drive && (hovered_drive || selected || drive_feedback.is_some());
+    let drive_qa_w = if show_drive_qa {
         crate::chrome::drive_banner::drive_quick_actions_width(
             line.row.opens.is_some(),
             line.row.dataless,
@@ -1528,13 +1559,9 @@ fn row(
     } else {
         0.
     };
-    let hovered_drive = in_drive && marks.hovered_drive.as_ref() == Some(&line.key);
-    let drive_feedback = marks
-        .drive_feedback
-        .as_ref()
-        .and_then(|(key, kind)| (key == &line.key).then_some(*kind));
     let room = look.name_w - name_prefix(line, look.icon) - dots - ext_w - drive_qa_w;
     let drawn = Drawn {
+        pane_id: marks.pane_id,
         line: line.clone(),
         at,
         run: if selected || ring {
@@ -1558,12 +1585,12 @@ fn row(
     };
     let renaming = marks.renaming.as_ref() == Some(&line.key);
     let uploading = crate::drive_sync::file_state_for(&line.key).is_some();
-    // A popover's anchor, a rename field, live Google Drive upload rings, and active
-    // hovered/feedback quick-action rows bypass the row display-list cache.
-    if renaming
+    // During live split/column dragging, render rows directly instead of churning
+    // 50+ RowPaint entity updates + uncached AnyView dispatches on every pixel.
+    if marks.live_resize
+        || renaming
         || uploading
-        || hovered_drive
-        || drive_feedback.is_some()
+        || show_drive_qa
         || (cursor && marks.anchor_held)
     {
         let rename = renaming.then(|| {
@@ -1584,7 +1611,7 @@ fn row(
 fn shell(drawn: &Drawn, pixels: Div, window: &Window) -> AnyElement {
     let (line, look, this) = (&drawn.line, &drawn.look, &drawn.this);
     let row = div()
-        .id(("ng.finder.row", drawn.at))
+        .id(("ng.finder.row", pane_slot(drawn.pane_id, drawn.at)))
         .w_full()
         .h(px(look.row_h))
         .relative()

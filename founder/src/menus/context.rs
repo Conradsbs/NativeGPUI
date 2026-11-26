@@ -561,7 +561,14 @@ pub(crate) fn sidebar(id: &SharedString) -> Menu {
         Some(name) => tag_row(id, name),
         None if id.starts_with('/') => place_row(id),
         None if id.as_ref() == crate::remote::DRIVE_ROW => drive_sign_in_row(),
-        None if crate::remote::is_remote(id) => server_row(intern(id)),
+        None if crate::remote::is_remote(id) => {
+            let at = intern(id);
+            if crate::remote::is_root(at) {
+                server_row(at)
+            } else {
+                pinned_remote_row(at)
+            }
+        }
         None if id.as_ref() == crate::search::RECENTS || crate::locations::is_location(id) => {
             special_row(intern(id))
         }
@@ -589,6 +596,37 @@ fn special_row(at: &'static str) -> Menu {
     menu
 }
 
+fn pinned_remote_row(at: &'static str) -> Menu {
+    let mut menu = Menu::default();
+    menu.item(MenuEntry::item("Open in New Tab"), Act::OpenTab(at));
+    menu.item(
+        MenuEntry::item("Open in New Window").option_alternate(),
+        Act::OpenWindowAt(at),
+    );
+    if crate::remote::is_connected(at) {
+        menu.item(
+            MenuEntry::item("Show in Enclosing Folder"),
+            Act::Enclosing(at),
+        );
+    }
+    menu.separator();
+    menu.item(
+        MenuEntry::item("Remove from Sidebar"),
+        Act::RemoveFromSidebar(at),
+    );
+    menu.separator();
+    menu.item(MenuEntry::item("Get Info"), Act::GetInfoAt(at));
+    menu.item(
+        MenuEntry::item("Show Inspector").option_alternate(),
+        Act::InspectorAt(at),
+    );
+    menu.item(
+        MenuEntry::item("Customize Icon\u{2026}"),
+        Act::CustomizeFolder(at),
+    );
+    menu
+}
+
 fn server_row(at: &'static str) -> Menu {
     let mut menu = Menu::default();
     menu.item(MenuEntry::item("Open in New Tab"), Act::OpenTab(at));
@@ -609,8 +647,13 @@ fn server_row(at: &'static str) -> Menu {
         );
     }
     menu.separator();
+    menu.item(
+        MenuEntry::item("Remove from Sidebar"),
+        Act::RemoveFromSidebar(at),
+    );
+    menu.separator();
     menu.item(MenuEntry::item("Get Info"), Act::GetInfoAt(at));
-    // The Drive row keeps one icon whether connected or not.
+    // The Drive root row keeps one icon whether connected or not.
     let icon = if crate::remote::is_drive(at) {
         crate::remote::DRIVE_ROW
     } else {

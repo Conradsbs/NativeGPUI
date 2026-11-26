@@ -453,11 +453,11 @@ impl FinderDemo {
             return;
         }
         let inner = f32::from(viewport.width) - f32::from(metrics.left) - f32::from(metrics.right);
-        // Split, the left pane lists in its own share of the width.
+        // Split, the left pane lists in its own exact integer share of the width.
         self.list_room = if self.peer.is_some() {
-            inner * (1. - self.split_target())
+            (inner - (inner * self.split_target()).round()).max(0.)
         } else {
-            inner
+            inner.round()
         };
         self.fit_name_column();
 

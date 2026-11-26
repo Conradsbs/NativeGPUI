@@ -622,7 +622,7 @@ pub fn locked(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.st_flags() & libc::UF_IMMUTABLE != 0)
 }
 
-/// A locked child refuses a delete of the folder it sits in, but not a trash, which is one rename.
+/// A locked child or read-only directory refuses a delete of the folder it sits in, but not a trash, which is one rename.
 fn unlock(path: &Path, deep: bool) -> io::Result<()> {
     let meta = std::fs::symlink_metadata(path)?;
     let flags = meta.st_flags();
@@ -632,6 +632,13 @@ fn unlock(path: &Path, deep: bool) -> io::Result<()> {
         crate::check(unsafe { libc::chflags(name.as_ptr(), flags & !libc::UF_IMMUTABLE) })?;
     }
     if deep && meta.is_dir() {
+        // User-owned read-only directories (e.g. 0555) block unlinking children even without UF_IMMUTABLE.
+        let mode = meta.mode() & 0o7777;
+        if mode & 0o700 != 0o700 {
+            if let Ok(name) = crate::c_path(path) {
+                let _ = unsafe { libc::chmod(name.as_ptr(), (mode | 0o700) as libc::mode_t) };
+            }
+        }
         for entry in std::fs::read_dir(path)? {
             unlock(&entry?.path(), true)?;
         }

@@ -25,18 +25,22 @@ pub(super) fn plan_diff(old: &Model, new: &Model) -> Plan {
     }
 
     let mut content = Vec::new();
-    let mut structural = old.roots.len() != new.roots.len() || old.nodes.len() != new.nodes.len();
-    if !structural {
-        structural = !old.child_keys(None).eq(new.child_keys(None));
-        for key in new.preorder() {
-            let (Some(old_node), Some(new_node)) = (old.node(key), new.node(key)) else {
-                structural = true;
-                break;
-            };
-            if old_node.content() != new_node.content() {
-                content.push(key);
-            }
-            structural = structural || !old.child_keys(Some(key)).eq(new.child_keys(Some(key)));
+    let mut structural = old.roots.len() != new.roots.len()
+        || old.nodes.len() != new.nodes.len()
+        || !old.child_keys(None).eq(new.child_keys(None));
+    for key in new.preorder() {
+        let (Some(old_node), Some(new_node)) = (old.node(key), new.node(key)) else {
+            structural = true;
+            continue;
+        };
+        if old.parent_key(key) != new.parent_key(key) {
+            structural = true;
+        }
+        if old_node.content() != new_node.content() {
+            content.push(key);
+        }
+        if !old.child_keys(Some(key)).eq(new.child_keys(Some(key))) {
+            structural = true;
         }
     }
 
@@ -105,21 +109,74 @@ fn apply_structure(
     let outline = &state.shared.outline;
     let shared = &state.shared;
     let saved = SavedState::capture(state);
-    outline.beginUpdates();
+    let mut reload_parents: Vec<Option<u64>> = Vec::new();
+    let mut incremental: Vec<(Option<u64>, &[u64])> = Vec::new();
     for (parent, was) in old_children {
-        diff_children(state, *parent, was, diff);
+        let wanted: Vec<u64> = shared.model.borrow().child_keys(*parent).collect();
+        if was == &wanted {
+            continue;
+        }
+        let parent_expanded = match parent {
+            None => true,
+            Some(key) => unsafe { outline.isItemExpanded(Some(&shared.item(*key))) },
+        };
+        // AppKit's data source already reflects `next`; mixing removals/insertions with moves
+        // inside one beginUpdates batch (or editing a collapsed parent) can read mismatched
+        // child indices. Reload those parents atomically instead.
+        let has_removals = was.iter().any(|k| !wanted.contains(k));
+        let has_insertions = wanted.iter().any(|k| !was.contains(k));
+        let survivors_old: Vec<u64> = was.iter().copied().filter(|k| wanted.contains(k)).collect();
+        let survivors_new: Vec<u64> = wanted.iter().copied().filter(|k| was.contains(k)).collect();
+        let has_moves = survivors_old != survivors_new;
+        let complex = (has_removals || has_insertions) && has_moves;
+        if !parent_expanded || complex {
+            reload_parents.push(*parent);
+        } else {
+            incremental.push((*parent, was.as_slice()));
+        }
     }
-    outline.endUpdates();
-    shared.wrote((diff.inserted + diff.removed + diff.moved) as u64);
-    expand_groups(state);
-
-    if outline.numberOfRows() != expected_rows(state) {
-        outline.reloadData();
+    if !incremental.is_empty() {
+        outline.beginUpdates();
+        for (parent, was) in incremental {
+            diff_children(state, parent, was, diff);
+        }
+        outline.endUpdates();
+        shared.wrote((diff.inserted + diff.removed + diff.moved) as u64);
+    }
+    let mut full_reloaded = false;
+    for parent in reload_parents {
+        match parent {
+            None => {
+                outline.reloadData();
+                expand_groups(state);
+                saved.restore(state);
+                diff.full_reloads += 1;
+                shared.wrote(1);
+                full_reloaded = true;
+                break;
+            }
+            Some(key) => {
+                unsafe { outline.reloadItem_reloadChildren(Some(&shared.item(key)), true) };
+                diff.reloaded_items += 1;
+                shared.wrote(1);
+            }
+        }
+    }
+    if !full_reloaded {
         expand_groups(state);
-        saved.restore(state);
-        diff.full_reloads += 1;
-        shared.wrote(1);
+        if outline.numberOfRows() != expected_rows(state) {
+            outline.reloadData();
+            expand_groups(state);
+            saved.restore(state);
+            diff.full_reloads += 1;
+            shared.wrote(1);
+        }
     }
+    let model = shared.model.borrow();
+    shared
+        .interned
+        .borrow_mut()
+        .retain(|key, _| model.contains_key(*key));
 }
 
 fn diff_children(state: &SidebarState, parent: Option<u64>, was: &[u64], diff: &mut SidebarDiff) {

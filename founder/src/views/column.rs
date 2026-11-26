@@ -254,11 +254,13 @@ impl FinderDemo {
             )
         };
 
+        let pane_id = cx.entity_id().as_u64();
+        let col_key = (((pane_id & 0xFFFF_FFFF) << 24) | ((index as u64) & 0x00FF_FFFF)) as usize;
         // `uniform_list` measures its items with no width of its own.
         let content_w = self.column_width(folder) - GRIP_W;
         // The count and the rows it indexes come from one read: a second read can be shorter.
         let list = uniform_list(
-            ("ng.finder.column.rows", index),
+            ("ng.finder.column.rows", col_key),
             rows.len(),
             move |range, _, _| {
                 let picked = |row: usize| match rows.get(row) {
@@ -292,8 +294,9 @@ impl FinderDemo {
                             })
                             .flex_1()
                             .overflow_hidden();
+                        let row_key = (((col_key as u64) << 20) ^ (row as u64)) as usize;
                         let cell = div()
-                            .id(("ng.finder.column.row", row))
+                            .id(("ng.finder.column.row", row_key))
                             .font_family(tokens::system_font_family())
                             .text_size(px(look.text))
                             .w(px(content_w))
@@ -375,6 +378,10 @@ impl FinderDemo {
                                     )
                                 } else if line.row.opens.is_none()
                                     && renaming.as_ref() != Some(&line.key)
+                                    && (is_selected
+                                        || drive_feedback
+                                            .as_ref()
+                                            .is_some_and(|(k, _)| k == &line.key))
                                     && crate::drive::has_row_actions(std::path::Path::new(line.key.as_ref()))
                                 {
                                     let fb = drive_feedback
@@ -384,9 +391,9 @@ impl FinderDemo {
                                         div()
                                             .flex_none()
                                             .ml(px(4.))
-                                            .opacity(if is_selected || fb.is_some() { 1.0 } else { 0.55 })
                                             .child(
                                                 crate::chrome::drive_banner::drive_column_quick_action(
+                                                    pane_id,
                                                     row,
                                                     line.key.clone(),
                                                     lit,
@@ -473,7 +480,7 @@ impl FinderDemo {
             cx,
         ));
 
-        let bars = native_scroll_bars(("ng.finder.column.scroll_bars", index))
+        let bars = native_scroll_bars(("ng.finder.column.scroll_bars", col_key))
             .vertical(&handle.0.borrow().base_handle);
         // Under the rows, so a folder row's own drop lands first.
         let edge = if self.spring.is_some() {
@@ -485,7 +492,7 @@ impl FinderDemo {
             }
         };
         let area = div()
-            .id(("ng.finder.column.area", index))
+            .id(("ng.finder.column.area", col_key))
             .absolute()
             .inset_0()
             .border(px(AREA_EDGE))
@@ -503,7 +510,7 @@ impl FinderDemo {
         );
         let area = drop_lands::<ExternalPaths>(area, key, folder, Lit::Outline(edge), this.clone());
         let column = div()
-            .id(("ng.finder.column", index))
+            .id(("ng.finder.column", col_key))
             .w(px(content_w))
             .flex_none()
             .relative()
@@ -520,7 +527,7 @@ impl FinderDemo {
                     .right_0()
                     .child(bars),
             );
-        rows_menu(("ng.finder.column.menu", index), this, hit, column).into_any_element()
+        rows_menu(("ng.finder.column.menu", col_key), this, hit, column).into_any_element()
     }
 
     pub(crate) fn column_open(
@@ -685,8 +692,9 @@ impl FinderDemo {
     fn preview_column(&self, line: &Line, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
         self.shown_hero
             .set(Some(self.hero_side(PREVIEW_W - 2. * PREVIEW_INSET)));
+        let pane_id = cx.entity_id().as_u64() as usize;
         div()
-            .id("ng.finder.column.preview")
+            .id(("ng.finder.column.preview", pane_id))
             .min_w(px(PREVIEW_W))
             .flex_1()
             .flex()
@@ -775,9 +783,10 @@ impl FinderDemo {
             }
         }
 
+        let pane_id = cx.entity_id().as_u64() as usize;
         let this = cx.entity();
         let browser = axis_locked(div())
-            .id("ng.finder.columns")
+            .id(("ng.finder.columns", pane_id))
             .flex_1()
             .flex()
             .child(canvas(
@@ -817,7 +826,8 @@ impl FinderDemo {
             .flex()
             .child(browser)
             .child(div().absolute().inset_0().child(
-                native_scroll_bars("ng.finder.columns.scroll_bars").horizontal(&self.column_scroll),
+                native_scroll_bars(("ng.finder.columns.scroll_bars", pane_id))
+                    .horizontal(&self.column_scroll),
             ))
             .into_any_element()
     }

@@ -649,7 +649,7 @@ pub(crate) fn drive_quick_actions_width(is_dir: bool, dataless: bool, key: &str)
     if !is_dir && dataless && !crate::drive::is_workspace_doc(Path::new(key)) {
         count += 1;
     }
-    count as f32 * 22.0 + 6.0
+    count as f32 * 20.0 + 6.0
 }
 
 /// Row action icons, drawn in the two-tone style of the sidebar icon set.
@@ -657,6 +657,10 @@ const OFFLINE_ICON: &str = include_str!("../../assets/quick-actions/offline.svg"
 const DOWNLOAD_LINK_ICON: &str = include_str!("../../assets/quick-actions/download-link.svg");
 const LINK_ICON: &str = include_str!("../../assets/quick-actions/link.svg");
 const OPEN_WEB_ICON: &str = include_str!("../../assets/quick-actions/open-web.svg");
+
+fn qa_slot(pane_id: u64, row_index: usize) -> usize {
+    (((pane_id & 0xFFFF_FFFF) << 24) | ((row_index as u64) & 0x00FF_FFFF)) as usize
+}
 
 fn quick_action_button(
     id: (&'static str, usize),
@@ -671,15 +675,15 @@ fn quick_action_button(
         SystemColor::SecondaryLabel
     };
     let hover_bg = if lit {
-        gpui::white().opacity(0.20)
+        gpui::white().opacity(0.22)
     } else {
-        system_color(SystemColor::Label).opacity(0.09)
+        system_color(SystemColor::Label).opacity(0.08)
     };
     let btn = div()
         .id(id)
-        .w(px(20.))
-        .h(px(20.))
-        .rounded(px(5.))
+        .w(px(18.))
+        .h(px(18.))
+        .rounded(px(4.))
         .flex()
         .items_center()
         .justify_center()
@@ -690,8 +694,8 @@ fn quick_action_button(
             cx.stop_propagation();
             on_click(event, window, cx);
         })
-        .children(tokens::svg_glyph(icon, px(16.), icon_color).map(|glyph| glyph.img()));
-    native_tooltip("ng.finder.drive.qa.tip", tooltip, btn).into_any_element()
+        .children(tokens::svg_glyph(icon, px(14.), icon_color).map(|glyph| glyph.img()));
+    native_tooltip(("ng.finder.drive.qa.tip", id.1), tooltip, btn).into_any_element()
 }
 
 fn feedback_pill(feedback: DriveFeedback, lit: bool) -> AnyElement {
@@ -772,12 +776,12 @@ fn feedback_pill(feedback: DriveFeedback, lit: bool) -> AnyElement {
 /// - Make Available Offline (cloud-only dataless files)
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drive_quick_actions(
+    pane_id: u64,
     row_index: usize,
     key: SharedString,
     is_dir: bool,
     dataless: bool,
     lit: bool,
-    emphasized: bool,
     feedback: Option<DriveFeedback>,
     this: WeakEntity<FinderDemo>,
 ) -> AnyElement {
@@ -785,19 +789,19 @@ pub(crate) fn drive_quick_actions(
         return feedback_pill(fb, lit);
     }
 
+    let slot = qa_slot(pane_id, row_index);
     let show_offline = !is_dir && dataless && !crate::drive::is_workspace_doc(Path::new(key.as_ref()));
     let mut bar = div()
         .flex_none()
         .flex()
         .items_center()
-        .gap(px(2.))
-        .opacity(if emphasized { 1.0 } else { 0.55 });
+        .gap(px(2.));
 
     if show_offline {
         let this = this.clone();
         let key = key.clone();
         bar = bar.child(quick_action_button(
-            ("ng.finder.drive.qa.dl", row_index),
+            ("ng.finder.drive.qa.dl", slot),
             OFFLINE_ICON,
             "Make Available Offline",
             lit,
@@ -813,7 +817,7 @@ pub(crate) fn drive_quick_actions(
         let this = this.clone();
         let key = key.clone();
         bar = bar.child(quick_action_button(
-            ("ng.finder.drive.qa.dlink", row_index),
+            ("ng.finder.drive.qa.dlink", slot),
             DOWNLOAD_LINK_ICON,
             "Copy Download Link",
             lit,
@@ -831,7 +835,7 @@ pub(crate) fn drive_quick_actions(
         let this = this.clone();
         let key = key.clone();
         bar = bar.child(quick_action_button(
-            ("ng.finder.drive.qa.link", row_index),
+            ("ng.finder.drive.qa.link", slot),
             LINK_ICON,
             "Copy Drive Link",
             lit,
@@ -846,7 +850,7 @@ pub(crate) fn drive_quick_actions(
     {
         let this = this.clone();
         bar = bar.child(quick_action_button(
-            ("ng.finder.drive.qa.open", row_index),
+            ("ng.finder.drive.qa.open", slot),
             OPEN_WEB_ICON,
             "Open in Google Drive",
             lit,
@@ -863,6 +867,7 @@ pub(crate) fn drive_quick_actions(
 
 /// Compact single quick-action button for Google Drive files in narrow Column View rows.
 pub(crate) fn drive_column_quick_action(
+    pane_id: u64,
     row_index: usize,
     key: SharedString,
     lit: bool,
@@ -873,7 +878,7 @@ pub(crate) fn drive_column_quick_action(
         return feedback_pill(fb, lit);
     }
     quick_action_button(
-        ("ng.finder.drive.col.dlink", row_index),
+        ("ng.finder.drive.col.dlink", qa_slot(pane_id, row_index)),
         DOWNLOAD_LINK_ICON,
         "Copy Download Link",
         lit,

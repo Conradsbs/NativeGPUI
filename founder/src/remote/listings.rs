@@ -68,6 +68,10 @@ pub(super) fn store(id: &'static str, rows: Vec<Arc<Row>>) {
     }
 }
 
+pub(crate) fn forget_listing(exact: &str) {
+    LISTINGS.lock().remove(exact);
+}
+
 pub(crate) fn forget_listings(under: &str) {
     LISTINGS.lock().retain(|id, _| !within(id, under));
 }

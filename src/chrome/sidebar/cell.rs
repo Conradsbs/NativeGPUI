@@ -448,7 +448,7 @@ fn make_cell(
 
 type Dots = HashMap<(Option<(u8, u8, u8)>, bool), Retained<NSImage>>;
 
-type Templates = HashMap<(SharedString, u32), Option<Retained<NSImage>>>;
+type Templates = HashMap<(SharedString, u32), Retained<NSImage>>;
 
 fn core_types_template(name: &SharedString, points: f64) -> Option<Retained<NSImage>> {
     thread_local! {
@@ -456,11 +456,11 @@ fn core_types_template(name: &SharedString, points: f64) -> Option<Retained<NSIm
     }
     let key = (name.clone(), points as u32);
     if let Some(hit) = TEMPLATES.with_borrow(|cache| cache.get(&key).cloned()) {
-        return hit;
+        return Some(hit);
     }
-    let built = build_core_types_template(name, points);
+    let built = build_core_types_template(name, points)?;
     TEMPLATES.with_borrow_mut(|cache| cache.insert(key, built.clone()));
-    built
+    Some(built)
 }
 
 fn nearest_rep_points(available: impl IntoIterator<Item = f64>, wanted: f64) -> Option<f64> {
@@ -476,12 +476,33 @@ const PRIVATE_SYMBOLS: &str =
     "/System/Library/PrivateFrameworks/SFSymbols.framework/Resources/CoreGlyphsPrivate.bundle";
 
 /// A symbol from the public catalog, else from the private one.
+/// Caches hits on the main thread and never caches misses, so transient lookup
+/// failures can never leave a row permanently iconless.
 pub fn system_symbol(name: &str) -> Option<Retained<NSImage>> {
-    let name = NSString::from_str(name);
-    NSImage::imageWithSystemSymbolName_accessibilityDescription(&name, None).or_else(|| {
-        let catalog = NSBundle::bundleWithPath(ns_string!(PRIVATE_SYMBOLS))?;
-        NSImage::imageWithSymbolName_bundle_variableValue(&name, Some(&catalog), 1.)
-    })
+    let on_main = MainThreadMarker::new().is_some();
+    thread_local! {
+        static SYMBOLS: RefCell<HashMap<String, Retained<NSImage>>> = RefCell::new(HashMap::new());
+    }
+    if on_main {
+        if let Some(hit) = SYMBOLS.with_borrow(|cache| cache.get(name).cloned()) {
+            return Some(hit);
+        }
+    }
+    let ns_name = NSString::from_str(name);
+    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns_name, None)
+        .or_else(|| {
+            let catalog = NSBundle::bundleWithPath(ns_string!(PRIVATE_SYMBOLS))?;
+            NSImage::imageWithSymbolName_bundle_variableValue(&ns_name, Some(&catalog), 1.)
+        })?;
+    if on_main {
+        SYMBOLS.with_borrow_mut(|cache| {
+            if cache.len() >= 512 {
+                cache.clear();
+            }
+            cache.insert(name.to_owned(), image.clone());
+        });
+    }
+    Some(image)
 }
 
 pub fn system_template(resource: &str, points: Pixels) -> Option<Retained<NSImage>> {
@@ -704,11 +725,11 @@ fn rasterize_svg(source: &str, points: f64, force_template: bool) -> Option<Reta
     trimmed.hash(&mut hasher);
     let key = (hasher.finish(), (points * 2.).round() as u32, force_template);
     thread_local! {
-        static SVGS: RefCell<HashMap<(u64, u32, bool), Option<Retained<NSImage>>>> =
+        static SVGS: RefCell<HashMap<(u64, u32, bool), Retained<NSImage>>> =
             RefCell::new(HashMap::new());
     }
     if let Some(hit) = SVGS.with_borrow(|cache| cache.get(&key).cloned()) {
-        return hit;
+        return Some(hit);
     }
 
     let owned;
@@ -759,12 +780,14 @@ fn rasterize_svg(source: &str, points: f64, force_template: bool) -> Option<Reta
         Some(image)
     })();
 
-    SVGS.with_borrow_mut(|cache| {
-        if cache.len() >= 128 {
-            cache.clear();
-        }
-        cache.insert(key, built.clone());
-    });
+    if let Some(ref image) = built {
+        SVGS.with_borrow_mut(|cache| {
+            if cache.len() >= 128 {
+                cache.clear();
+            }
+            cache.insert(key, image.clone());
+        });
+    }
     built
 }
 
@@ -779,16 +802,34 @@ pub fn emoji_preview(text: &str, points: Pixels) -> Option<Retained<NSImage>> {
 }
 
 fn file_icon_image(path: &SharedString, points: f64) -> Option<Retained<NSImage>> {
+    thread_local! {
+        static FILE_ICONS: RefCell<HashMap<(SharedString, u32), Retained<NSImage>>> =
+            RefCell::new(HashMap::new());
+    }
+    let key = (path.clone(), points as u32);
+    if let Some(hit) = FILE_ICONS.with_borrow(|cache| cache.get(&key).cloned()) {
+        return Some(hit);
+    }
     let icon = NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(path));
     let copy: Retained<NSImage> = unsafe { msg_send![&*icon, copy] };
     copy.setSize(NSSize::new(points, points));
     copy.setTemplate(false);
+    FILE_ICONS.with_borrow_mut(|cache| {
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        cache.insert(key, copy.clone());
+    });
     Some(copy)
 }
 
 fn icon_image(icon: &SidebarIcon, points: f64) -> Option<Retained<NSImage>> {
     match icon {
         SidebarIcon::Symbol(name) | SidebarIcon::TintedSymbol(name, _) => system_symbol(name),
+        SidebarIcon::SymbolOrFallback(name, fallback)
+        | SidebarIcon::TintedSymbolOrFallback(name, fallback, _) => {
+            system_symbol(name).or_else(|| system_symbol(fallback))
+        }
         SidebarIcon::SymbolOrResource(name, resource)
         | SidebarIcon::TintedSymbolOrResource(name, resource, _) => {
             system_symbol(name).or_else(|| core_types_template(resource, points))
@@ -818,6 +859,7 @@ fn configure_cell(cell: &SidebarCell, node: &Node, icon_points: f64) {
         node.icon,
         Some(
             SidebarIcon::TintedSymbol(..)
+                | SidebarIcon::TintedSymbolOrFallback(..)
                 | SidebarIcon::TintedSymbolOrResource(..)
                 | SidebarIcon::TintedSvg(..)
                 | SidebarIcon::Emoji(..)
@@ -830,7 +872,7 @@ fn configure_cell(cell: &SidebarCell, node: &Node, icon_points: f64) {
         let image = node
             .icon
             .as_ref()
-            .and_then(|icon| icon_image(icon, icon_points));
+            .and_then(|icon| icon_image(icon, icon_points).or_else(|| system_symbol("folder")));
         view.setImage(image.as_deref());
     }
 

@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::channel;
 
 use block2::RcBlock;
@@ -11,7 +12,7 @@ use finder_fs::volumes::Standard;
 use gpui::{App, SharedString, Window, prelude::*, px};
 use native_gpui::sidebar::{
     NativeSidebar, SidebarDrop, SidebarExpand, SidebarIcon, SidebarItem, SidebarMove,
-    SidebarOptions, sidebar_group, sidebar_item, system_symbol,
+    SidebarOptions, sidebar_group, sidebar_item,
 };
 use native_gpui::tokens::SystemColor;
 use native_gpui::{CheckState, Material};
@@ -54,10 +55,22 @@ thread_local! {
     static LAST: RefCell<Vec<Group>> = const { RefCell::new(Vec::new()) };
 }
 
+static SIDEBAR_GEN: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn bump_sidebar_gen() -> u64 {
+    SIDEBAR_GEN.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+pub(crate) fn sidebar_gen() -> u64 {
+    SIDEBAR_GEN.load(Ordering::Acquire)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Glyph {
     Symbol(&'static str),
     TintedSymbol(&'static str, SystemColor),
+    SymbolFallback(&'static str, &'static str),
+    TintedSymbolFallback(&'static str, &'static str, SystemColor),
     SymbolOr(&'static str, &'static str),
     TintedSymbolOr(&'static str, &'static str, SystemColor),
     Svg(&'static str),
@@ -73,6 +86,12 @@ impl Glyph {
         match self {
             Glyph::Symbol(name) => SidebarIcon::Symbol(name.into()),
             Glyph::TintedSymbol(name, color) => SidebarIcon::TintedSymbol(name.into(), color),
+            Glyph::SymbolFallback(name, fallback) => {
+                SidebarIcon::SymbolOrFallback(name.into(), fallback.into())
+            }
+            Glyph::TintedSymbolFallback(name, fallback, color) => {
+                SidebarIcon::TintedSymbolOrFallback(name.into(), fallback.into(), color)
+            }
             Glyph::SymbolOr(name, art) => SidebarIcon::SymbolOrResource(name.into(), art.into()),
             Glyph::TintedSymbolOr(name, art, color) => {
                 SidebarIcon::TintedSymbolOrResource(name.into(), art.into(), color)
@@ -148,7 +167,7 @@ fn customized_glyph(id: &str, path: Option<&Path>, base: Glyph) -> Glyph {
                     None => Glyph::Svg(svg),
                 };
             }
-            SidebarArt::Symbol(name) if system_symbol(name).is_some() => {
+            SidebarArt::Symbol(name) if !name.is_empty() => {
                 let name = intern(name);
                 return match color {
                     Some(color) => Glyph::TintedSymbol(name, color),
@@ -171,7 +190,7 @@ fn customized_glyph(id: &str, path: Option<&Path>, base: Glyph) -> Glyph {
             };
         }
         match finder_fs::folder_icon::read(path) {
-            Some(Decoration::Symbol(name)) if system_symbol(&name).is_some() => {
+            Some(Decoration::Symbol(name)) if !name.is_empty() => {
                 prefs::adopt_sidebar_icon_art(id, SidebarArt::Symbol(name.clone()));
                 let name = intern(&name);
                 return match color {
@@ -189,7 +208,11 @@ fn customized_glyph(id: &str, path: Option<&Path>, base: Glyph) -> Glyph {
     }
     match (base, color) {
         (Glyph::Symbol(name), Some(color)) => Glyph::TintedSymbol(name, color),
+        (Glyph::SymbolFallback(name, fallback), Some(color)) => {
+            Glyph::TintedSymbolFallback(name, fallback, color)
+        }
         (Glyph::SymbolOr(name, art), Some(color)) => Glyph::TintedSymbolOr(name, art, color),
+        (Glyph::Svg(svg), Some(color)) => Glyph::TintedSvg(svg, color),
         _ => base,
     }
 }
@@ -259,7 +282,7 @@ pub(crate) fn preview_symbol(id: &str) -> &'static str {
     }
     if crate::remote::is_remote(id) {
         return match server_glyph(&crate::remote::host(id)) {
-            Glyph::Symbol(name) => name,
+            Glyph::Symbol(name) | Glyph::SymbolFallback(name, _) => name,
             _ => "display",
         };
     }
@@ -296,20 +319,26 @@ fn pinned_glyph(path: &Path) -> Glyph {
 }
 
 fn provider_glyph(root: Option<&Path>) -> Glyph {
-    // A provider may name a symbol from its own bundle, which only it can load.
+    // A provider may name a symbol from its own bundle; resolve safely on the main thread.
     let named = root
         .and_then(finder_fs::sidebar::provider_symbol)
-        .filter(|name| system_symbol(name).is_some());
-    Glyph::Symbol(named.map_or("externaldrive.badge.icloud", |name| intern(&name)))
+        .filter(|name| !name.is_empty());
+    match named {
+        Some(name) => Glyph::SymbolFallback(intern(&name), "externaldrive.badge.icloud"),
+        None => Glyph::Symbol("externaldrive.badge.icloud"),
+    }
 }
 
-// A symbol cached by another macOS release may not exist on this one.
+// A symbol cached by another macOS release may not exist on this one; resolve safely on the main thread.
 fn server_glyph(host: &str) -> Glyph {
     let symbol = server_symbol(host);
-    Glyph::Symbol(system_symbol(symbol).map_or("display", |_| symbol))
+    Glyph::SymbolFallback(symbol, "display")
 }
 
 pub(crate) const GOOGLE_DRIVE_SYMBOL: &str = "triangle";
+
+/// Crisp monochrome Google Drive triangle rendered as a macOS sidebar template icon.
+const GOOGLE_DRIVE_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="black" d="M8.55 3.6L2.15 14.7L5.25 20.05L11.65 8.95Z"/><path fill="black" d="M9.45 3.6L15.45 3.6L21.85 14.7L15.85 14.7Z"/><path fill="black" d="M6.15 20.4L18.75 20.4L21.85 15.1L9.25 15.1Z"/></svg>"#;
 
 /// Always there: clicking it connects (signing in the first time); connected, it ejects.
 fn google_drive_row() -> Row {
@@ -322,7 +351,7 @@ fn google_drive_row() -> Row {
             connected.unwrap_or(crate::remote::DRIVE_ROW),
             "Google Drive",
             // Keyed to the row, not the session, so a custom icon outlives Eject.
-            customized_glyph(crate::remote::DRIVE_ROW, None, Glyph::Symbol(GOOGLE_DRIVE_SYMBOL)),
+            customized_glyph(crate::remote::DRIVE_ROW, None, Glyph::Svg(GOOGLE_DRIVE_SVG)),
         )
     }
 }
@@ -559,6 +588,7 @@ pub(crate) fn shown_sections() -> Vec<(&'static str, Vec<(Shown, String, CheckSt
 }
 
 pub(crate) fn set_row_shown(shown: Shown, on: bool) {
+    bump_sidebar_gen();
     prefs::set_setting_on(&key(shown), on);
     let Some(id) = on.then(|| row_id(shown)).flatten() else {
         return;
@@ -600,6 +630,7 @@ pub(crate) fn tag_shown(id: &str) -> CheckState {
 }
 
 pub(crate) fn show_tag_row(id: &str, on: bool) {
+    bump_sidebar_gen();
     let mut removed = prefs::removed(TAGS);
     removed.retain(|gone| gone != id);
     if !on {
@@ -899,13 +930,20 @@ pub(crate) fn remember(groups: &[Group]) {
 }
 
 pub(crate) fn reload_sidebars(cx: &mut App) {
+    let gen = bump_sidebar_gen();
     let windows: Vec<_> = cx
         .windows()
         .into_iter()
         .filter_map(|window| window.downcast::<FinderDemo>())
         .collect();
     cx.spawn(async move |cx| {
-        let groups = cx.background_executor().spawn(async { groups() }).await;
+        let groups = cx
+            .background_executor()
+            .spawn(async { objc2::rc::autoreleasepool(|_| groups()) })
+            .await;
+        if sidebar_gen() != gen {
+            return;
+        }
         for window in windows {
             let groups = groups.clone();
             window
@@ -929,6 +967,7 @@ impl FinderDemo {
     }
 
     fn sidebar_items(&self) -> Vec<SidebarItem> {
+        let drive_connecting = crate::remote::is_drive_connecting();
         self.sidebar_groups
             .iter()
             .zip(&self.sidebar_rows)
@@ -936,10 +975,17 @@ impl FinderDemo {
                 sidebar_group(group.id, finder_fs::words::say(group.title).into_owned()).children(
                     order.iter().filter_map(|wanted| {
                         let row = group.rows.iter().find(|row| row.id == *wanted)?;
+                        let is_drive_root = row.id == crate::remote::DRIVE_ROW
+                            || (crate::remote::is_drive(row.id) && crate::remote::is_root(row.id));
+                        let progress = if is_drive_root && drive_connecting {
+                            Some(-1.0)
+                        } else {
+                            crate::drive_sync::sidebar_progress_for(row.id)
+                        };
                         Some(
                             sidebar_item(row.id, row.title.clone())
                                 .icon(row.glyph.icon())
-                                .progress(crate::drive_sync::sidebar_progress_for(row.id))
+                                .progress(progress)
                                 .ejectable(row.eject)
                                 .accepts_drops(row.drops)
                                 .muted(row.muted),
@@ -1139,6 +1185,8 @@ impl FinderDemo {
     }
 
     pub(crate) fn remove_from_sidebar(&mut self, id: &str, cx: &mut Context<Self>) {
+        bump_sidebar_gen();
+        let mut unpinned = false;
         for group in [FAVOURITES, LOCATIONS] {
             let pinned = prefs::pinned(group);
             let keep: Vec<&str> = pinned
@@ -1148,16 +1196,31 @@ impl FinderDemo {
                 .collect();
             if keep.len() != pinned.len() {
                 prefs::set_pinned(group, &keep);
+                unpinned = true;
             }
         }
-        if let Some(group) = self
-            .sidebar_groups
-            .iter()
-            .find(|group| group.rows.iter().any(|row| row.id == id))
-        {
-            let mut removed = prefs::removed(group.id);
-            removed.push(id.to_owned());
-            prefs::set_removed(group.id, &strs(&removed));
+        let is_drive_root = id == crate::remote::DRIVE_ROW
+            || (crate::remote::is_drive(id) && crate::remote::is_root(id));
+        if is_drive_root && !unpinned {
+            set_row_shown(Shown::GoogleDrive, false);
+            let mut removed = prefs::removed(LOCATIONS);
+            if !removed.iter().any(|gone| gone == crate::remote::DRIVE_ROW) {
+                removed.push(crate::remote::DRIVE_ROW.to_owned());
+                prefs::set_removed(LOCATIONS, &strs(&removed));
+            }
+        } else if !unpinned {
+            for group in &self.sidebar_groups {
+                if group.rows.iter().any(|row| row.id == id) {
+                    let mut removed = prefs::removed(group.id);
+                    if !removed.iter().any(|gone| gone == id) {
+                        removed.push(id.to_owned());
+                        prefs::set_removed(group.id, &strs(&removed));
+                    }
+                }
+            }
+        }
+        for group in &mut self.sidebar_groups {
+            group.rows.retain(|row| row.id != id);
         }
         for rows in &mut self.sidebar_rows {
             rows.retain(|row| *row != id);
@@ -1167,6 +1230,7 @@ impl FinderDemo {
     }
 
     fn reorder(&mut self, moved: &SidebarMove) {
+        bump_sidebar_gen();
         let Some(group) = moved.parent.as_ref().and_then(|parent| {
             self.sidebar_groups
                 .iter()
@@ -1218,6 +1282,7 @@ impl FinderDemo {
             return;
         }
         let group = self.sidebar_groups[at].id;
+        bump_sidebar_gen();
         let mut pinned = prefs::pinned(group);
         for id in &folders {
             if !pinned.iter().any(|kept| kept == id) {
@@ -1479,6 +1544,7 @@ mod tests {
 
         // Color only (clear custom symbol) tints base folder glyph.
         finder_fs::folder_icon::write(&dir, None).unwrap();
+        prefs::set_sidebar_icon_art(id, None);
         assert_eq!(
             customized_glyph(id, Some(&dir), Glyph::Symbol("folder")),
             Glyph::TintedSymbol("folder", SystemColor::SystemGreen)
@@ -1486,6 +1552,7 @@ mod tests {
 
         // Custom emoji overrides icon.
         finder_fs::folder_icon::write(&dir, Some(&Decoration::Emoji("🚀".into()))).unwrap();
+        prefs::set_sidebar_icon_art(id, None);
         assert_eq!(
             customized_glyph(id, Some(&dir), Glyph::Symbol("folder")),
             Glyph::Emoji("🚀")
@@ -1494,12 +1561,14 @@ mod tests {
         // Custom SVG picks up folder color as TintedSvg and clears previous decoration.
         let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></svg>"#;
         finder_fs::folder_icon::write_svg(&dir, Some(svg)).unwrap();
+        prefs::set_sidebar_icon_art(id, None);
         assert_eq!(
             customized_glyph(id, Some(&dir), Glyph::Symbol("folder")),
             Glyph::TintedSvg(intern(svg), SystemColor::SystemGreen)
         );
         // Clearing decoration also clears SVG.
         finder_fs::folder_icon::write(&dir, None).unwrap();
+        prefs::set_sidebar_icon_art(id, None);
         assert_eq!(
             customized_glyph(id, Some(&dir), Glyph::Symbol("folder")),
             Glyph::TintedSymbol("folder", SystemColor::SystemGreen)
@@ -1531,24 +1600,54 @@ mod tests {
             Glyph::Symbol("clock")
         );
 
+        prefs::set_sidebar_icon_art(id, None);
+        prefs::set_sidebar_icon_color(id, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn sidebar_menus_expose_customize_for_all_favorites_and_locations() {
+    fn sidebar_menus_expose_customize_and_remove_for_favorites_and_locations() {
         for group in groups() {
             if group.id == TAGS {
                 continue;
             }
             for r in &group.rows {
                 let menu = crate::menus::sidebar(&SharedString::new_static(r.id));
-                let has_customize = menu
+                let has_customize = menu.acts.iter().any(|act| {
+                    matches!(
+                        act,
+                        crate::menus::Act::CustomizeFolder(target)
+                            if *target == r.id
+                                || (crate::remote::is_drive(r.id)
+                                    && crate::remote::is_root(r.id)
+                                    && *target == crate::remote::DRIVE_ROW)
+                    )
+                });
+                let has_remove = menu
                     .acts
                     .iter()
-                    .any(|act| matches!(act, crate::menus::Act::CustomizeFolder(target) if *target == r.id));
+                    .any(|act| matches!(act, crate::menus::Act::RemoveFromSidebar(target) if *target == r.id));
                 assert_eq!(menu.entries.len(), menu.acts.len(), "mismatch for {}", r.id);
                 assert!(has_customize, "missing Customize act for {} ({})", r.title, r.id);
+                assert!(has_remove, "missing RemoveFromSidebar act for {} ({})", r.title, r.id);
             }
         }
+
+        // Pinned remote subfolder (e.g. a Google Drive folder pinned under Favorites) must expose
+        // Remove from Sidebar and Customize Icon keyed to the subfolder, not Eject Google Drive.
+        let pinned_drive_folder = "gdrive://user@example.com/My Drive/ForgeGUI Drive";
+        let menu = crate::menus::sidebar(&SharedString::new_static(pinned_drive_folder));
+        assert!(
+            menu.acts.iter().any(|act| matches!(act, crate::menus::Act::RemoveFromSidebar(t) if *t == pinned_drive_folder)),
+            "pinned remote folder must offer Remove from Sidebar"
+        );
+        assert!(
+            menu.acts.iter().any(|act| matches!(act, crate::menus::Act::CustomizeFolder(t) if *t == pinned_drive_folder)),
+            "pinned remote folder must customize its own icon"
+        );
+        assert!(
+            !menu.acts.iter().any(|act| matches!(act, crate::menus::Act::Eject(_) | crate::menus::Act::SignOutDrive(_))),
+            "pinned remote subfolder must not show Eject or Sign Out"
+        );
     }
 }

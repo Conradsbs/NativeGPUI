@@ -59,6 +59,8 @@ pub const CORE_TYPES_BUNDLE: &str = "/System/Library/CoreServices/CoreTypes.bund
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SidebarIcon {
     Symbol(SharedString),
+    /// A symbol, else this fallback SF symbol (resolved on the main thread).
+    SymbolOrFallback(SharedString, SharedString),
     /// A symbol, else this CoreTypes resource.
     SymbolOrResource(SharedString, SharedString),
     SystemResource(SharedString),
@@ -66,6 +68,8 @@ pub enum SidebarIcon {
     Dots,
     /// A template symbol in this colour wherever AppKit tints the row.
     TintedSymbol(SharedString, SystemColor),
+    /// A symbol (or fallback SF symbol) tinted in this colour.
+    TintedSymbolOrFallback(SharedString, SharedString, SystemColor),
     /// A symbol (or CoreTypes fallback resource) tinted in this colour.
     TintedSymbolOrResource(SharedString, SharedString, SystemColor),
     /// Inline SVG markup (or an absolute `.svg` file path). Monochrome SVGs act as templates;
@@ -676,7 +680,18 @@ impl NativeSidebar {
         let state = &*self.0;
         let outline = &state.shared.outline;
 
-        let wanted = id.and_then(|id| state.shared.model.borrow().key_for_id(id));
+        let wanted = id.and_then(|id| {
+            let model = state.shared.model.borrow();
+            let keys = model.keys_for_id(id);
+            keys.iter()
+                .copied()
+                .find(|&key| {
+                    model.parent_key(key).is_none_or(|parent| unsafe {
+                        outline.isItemExpanded(Some(&state.shared.item(parent)))
+                    })
+                })
+                .or_else(|| keys.first().copied())
+        });
         let row = match wanted {
             Some(key) => {
                 state.shared.expanding(|| reveal(state, key));

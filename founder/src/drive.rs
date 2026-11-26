@@ -21,9 +21,12 @@ fn native(path: &Path) -> Option<&str> {
     path.to_str().filter(|id| crate::remote::is_drive(id))
 }
 
-/// Whether the row gets Drive's quick actions: a Drive-app folder or the built-in Drive.
+/// Whether the row gets Drive's quick actions: a Drive-app folder or a real item in the built-in Drive.
 pub(crate) fn has_row_actions(path: &Path) -> bool {
-    native(path).is_some() || crate::drive_sync::drive_root_of(path).is_some()
+    match native(path) {
+        Some(native) => crate::remote::drive_item(native).is_some(),
+        None => crate::drive_sync::drive_root_of(path).is_some(),
+    }
 }
 
 /// `Path::is_dir` that also knows the built-in Drive's folders.

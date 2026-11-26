@@ -16,16 +16,15 @@ use crate::menus;
 use crate::palette::Palette;
 use crate::prefs;
 use crate::ui::click_kind;
-use crate::view::overflows;
 use crate::views::list::{ICON_SMALL, detail_text, name_prefix};
 
 const COL_DATE: f32 = 96.;
-const COL_SIZE: f32 = 60.;
-const COL_KIND: f32 = 82.;
+const COL_SIZE: f32 = 78.;
+const COL_KIND: f32 = 96.;
 const COL_OPENED: f32 = 96.;
-const COL_TAGS: f32 = 75.;
-const COL_VERSION: f32 = 60.;
-const COL_COMMENTS: f32 = 140.;
+const COL_TAGS: f32 = 88.;
+const COL_VERSION: f32 = 66.;
+const COL_COMMENTS: f32 = 130.;
 const COL_SHARED_BY: f32 = 110.;
 
 pub(crate) const HEADER_H: f32 = 28.;
@@ -56,21 +55,17 @@ fn name_least(size: f32, icon: f32) -> f32 {
     PANE_INSET + NAME_FIT_LEAST + icon - ICON_SMALL + NAME_FIT_PER_POINT * size
 }
 
-/// Compact floor used only when squeezing columns to fit a narrow pane; manual
-/// dragging can still narrow a column down to `COL_MIN_W` or widen it past the
-/// viewport to scroll horizontally.
-fn squeeze_min(column: Column) -> f32 {
+/// Non-truncating floor for each column's badge/label pill used when auto-fitting
+/// enabled columns into a narrow pane. Manual divider dragging can still narrow a
+/// column down to `COL_MIN_W` or widen it past the viewport to scroll horizontally.
+fn label_min(column: Column) -> f32 {
     match column {
-        Column::Size => 44.,
-        Column::Version => 42.,
-        Column::Tags => 50.,
-        Column::Kind | Column::Application => 56.,
-        Column::Modified
-        | Column::Created
-        | Column::Added
-        | Column::Opened
-        | Column::Comments
-        | Column::SharedBy => 60.,
+        Column::Size => 72.,
+        Column::Version => 52.,
+        Column::Tags => 62.,
+        Column::Kind | Column::Application => 68.,
+        Column::Modified | Column::Created | Column::Added | Column::Opened => 76.,
+        Column::Comments | Column::SharedBy => 72.,
         Column::Name => NAME_FIT_LEAST,
     }
 }
@@ -79,6 +74,9 @@ fn squeeze_min(column: Column) -> f32 {
 pub(crate) struct ColumnSpec {
     pub(crate) column: Column,
     pub(crate) width: f32,
+    /// Preferred unsqueezed width so narrowing a pane can tighten columns
+    /// gracefully and widening it restores them automatically.
+    pub(crate) desired: f32,
 }
 
 impl ColumnSpec {
@@ -94,7 +92,11 @@ impl ColumnSpec {
             Column::Comments => COL_COMMENTS,
             Column::SharedBy => COL_SHARED_BY,
         };
-        Self { column, width }
+        Self {
+            column,
+            width,
+            desired: width,
+        }
     }
 }
 
@@ -184,12 +186,16 @@ fn cell_body(
         .child(div().w(px(inset)).flex_none())
         // Hosted, not GPUI: the band's material sits above the whole Metal layer and would blur it.
         .child(
-            div().flex_1().child(
-                native_label(id, column_title(column))
-                    .font_size(tokens::small_system_font_size())
-                    .weight(weight)
-                    .color(color),
-            ),
+            div()
+                .flex_1()
+                .min_w_0()
+                .pr(px(if sorted { SORT_INSET + 14. } else { 4. }))
+                .child(
+                    native_label(id, column_title(column))
+                        .font_size(tokens::small_system_font_size())
+                        .weight(weight)
+                        .color(color),
+                ),
         )
         .when(sorted, |body| {
             body.child(
@@ -210,20 +216,21 @@ impl FinderDemo {
         name_least(self.list_look.text, self.list_look.icon)
     }
 
+    /// Compact floor for the Name column when making space for enabled label columns:
+    /// leaves room for icon + shortened filename + extension badge before touching label pills.
+    fn name_compact_min_w(&self) -> f32 {
+        (crate::views::list::ICON_X + self.list_look.icon + 6. + 60.).round()
+    }
+
     pub(crate) fn fit_name_column(&mut self) {
         let span = self.list_room;
-        let content = self.list_content_w();
-        if self.list_span.is_nan() {
-            self.name_w = (span - content + self.name_w).max(self.name_min_w());
-        } else if span != self.list_span {
-            let change = if overflows(content, self.list_span) {
-                (span - content).max(0.)
-            } else {
-                span - self.list_span
-            };
-            self.name_w = (self.name_w + change).max(self.name_min_w());
+        if span <= 0. {
+            return;
         }
-        self.list_span = span;
+        if self.list_span.is_nan() || (span - self.list_span).abs() >= 0.5 {
+            self.rebalance_columns();
+            self.list_span = span;
+        }
     }
 
     /// All enabled columns always show — never dropped in narrow panes; if they
@@ -232,27 +239,42 @@ impl FinderDemo {
         self.list_columns.len()
     }
 
-    /// Tries to squeeze Name and property columns into `list_room` (down to
-    /// their compact `squeeze_min` floors) so 3-4 properties fit even in tight
-    /// space. If still wider than `list_room`, they overflow cleanly and scroll
-    /// horizontally.
-    fn squeeze_columns_to_fit(&mut self) {
-        if self.list_room <= 0. || self.list_columns.is_empty() {
+    /// Balances `Name` and enabled property columns into `list_room`:
+    /// 1. Gives every enabled label column its full `desired` width and shortens `Name`
+    ///    first (down to `name_compact_min_w`) so labels never clip or overlap.
+    /// 2. Only once `Name` reaches its compact floor, trims excess slack down to each
+    ///    column's non-truncating `label_min` floor.
+    /// 3. If even `name_compact_min_w + sum(label_min)` exceeds `list_room`, holds columns
+    ///    at their readable floors and lets horizontal scrolling handle the overflow cleanly.
+    /// 4. When the pane widens again (or a column is removed), automatically restores
+    ///    columns back toward `desired` before handing extra room to `Name`.
+    fn rebalance_columns(&mut self) {
+        if self.list_room <= 0. {
             return;
         }
-        let min_name = self.name_min_w();
-        let overhead = PANE_INSET + LAST_EXTRA;
-        let detail_sum: f32 = self.list_columns.iter().map(|spec| spec.width).sum();
-        let avail_for_details = self.list_room - overhead - min_name;
-        if detail_sum <= avail_for_details {
-            self.name_w = (self.list_room - overhead - detail_sum).max(min_name);
+        let compact_name = self.name_compact_min_w();
+        let overhead = PANE_INSET
+            + if self.list_columns.is_empty() {
+                0.
+            } else {
+                LAST_EXTRA
+            };
+        let desired_sum: f32 = self.list_columns.iter().map(|spec| spec.desired).sum();
+        let avail_for_details = (self.list_room - overhead - compact_name).max(0.);
+        if desired_sum <= avail_for_details {
+            for spec in &mut self.list_columns {
+                spec.width = spec.desired;
+            }
+            self.name_w = (self.list_room - overhead - desired_sum)
+                .max(compact_name)
+                .round();
             return;
         }
-        self.name_w = min_name;
+        self.name_w = compact_name;
         let floors: Vec<f32> = self
             .list_columns
             .iter()
-            .map(|spec| squeeze_min(spec.column).min(spec.width))
+            .map(|spec| label_min(spec.column).min(spec.desired))
             .collect();
         let floor_sum: f32 = floors.iter().sum();
         let target = avail_for_details.max(floor_sum);
@@ -260,14 +282,18 @@ impl FinderDemo {
             .list_columns
             .iter()
             .zip(&floors)
-            .map(|(spec, &floor)| (spec.width - floor).max(0.))
+            .map(|(spec, &floor)| (spec.desired - floor).max(0.))
             .sum();
         if reducible > 0. {
-            let need = (detail_sum - target).clamp(0., reducible);
+            let need = (desired_sum - target).clamp(0., reducible);
             let ratio = need / reducible;
             for (spec, &floor) in self.list_columns.iter_mut().zip(&floors) {
-                let slack = (spec.width - floor).max(0.);
-                spec.width = (spec.width - slack * ratio).max(floor).round();
+                let slack = (spec.desired - floor).max(0.);
+                spec.width = (spec.desired - slack * ratio).max(floor).round();
+            }
+        } else {
+            for (spec, &floor) in self.list_columns.iter_mut().zip(&floors) {
+                spec.width = floor.round();
             }
         }
     }
@@ -353,6 +379,7 @@ impl FinderDemo {
             index => {
                 if let Some(spec) = self.list_columns.get_mut(index - 1) {
                     spec.width = width;
+                    spec.desired = width;
                 }
             }
         }
@@ -422,7 +449,9 @@ impl FinderDemo {
                 self.set_column_w(index, next);
                 if event.event.modifiers.alt {
                     if let Some(neighbour) = self.list_columns.get_mut(index) {
-                        neighbour.width = (neighbour.width - (next - width)).max(COL_MIN_W);
+                        let w = (neighbour.width - (next - width)).max(COL_MIN_W);
+                        neighbour.width = w;
+                        neighbour.desired = w;
                     }
                 }
             }
@@ -443,7 +472,7 @@ impl FinderDemo {
         let here = self.columns_home();
         prefs::set_list_column_width(here, Column::Name, self.name_w);
         for spec in &self.list_columns {
-            prefs::set_list_column_width(here, spec.column, spec.width);
+            prefs::set_list_column_width(here, spec.column, spec.desired);
         }
     }
 
@@ -455,63 +484,53 @@ impl FinderDemo {
     pub(crate) fn load_columns(&mut self) {
         let here = self.columns_home();
         self.list_columns = columns_for(here);
-        let mut manually_widened = false;
         for spec in &mut self.list_columns {
             let default = ColumnSpec::of(spec.column).width;
-            if let Some(kept) = prefs::list_column_width(here, spec.column) {
-                spec.width = kept.max(COL_MIN_W);
-                if kept > default + 1. {
-                    manually_widened = true;
+            let width = if let Some(kept) = prefs::list_column_width(here, spec.column) {
+                // Upgrade legacy 60px default Size widths so colored size pills don't truncate.
+                if spec.column == Column::Size && (kept - 60.).abs() < 1. {
+                    default
+                } else {
+                    kept.max(COL_MIN_W)
                 }
             } else {
-                spec.width = default;
-            }
+                default
+            };
+            spec.width = width;
+            spec.desired = width;
         }
         let least = self.name_min_w();
         let open_least = least.max(PANE_INSET + NAME_OPEN_LEAST);
         self.name_w = match prefs::list_column_width(here, Column::Name) {
-            Some(kept) => {
-                if kept > open_least + 1. {
-                    manually_widened = true;
-                }
-                kept.max(least)
-            }
+            Some(kept) => kept.max(self.name_compact_min_w()),
             None => open_least,
         };
         if self.list_room > 0. {
-            let fill = self.list_room - self.list_content_w() + self.name_w;
-            if fill >= least {
-                self.name_w = fill;
-            } else if !manually_widened {
-                self.squeeze_columns_to_fit();
-            }
+            self.rebalance_columns();
         }
         self.list_span = self.list_room;
     }
 
     pub(crate) fn toggle_column(&mut self, column: Column, cx: &mut Context<Self>) {
         let read = self.wants_extras();
-        let added = match self
+        match self
             .list_columns
             .iter()
             .position(|spec| spec.column == column)
         {
             Some(index) => {
                 self.list_columns.remove(index);
-                false
             }
             None => {
                 self.list_columns.push(ColumnSpec::of(column));
-                true
             }
-        };
+        }
         self.persist_columns();
-        if added && self.list_room > 0. {
-            self.squeeze_columns_to_fit();
+        if self.list_room > 0. {
+            self.rebalance_columns();
             self.list_span = self.list_room;
         } else {
             self.list_span = f32::NAN;
-            self.fit_name_column();
         }
         if !read && self.wants_extras() {
             self.resort((self.sort, self.ascending), cx);
@@ -577,9 +596,14 @@ pub(crate) struct HeaderBand {
     demo: WeakEntity<FinderDemo>,
 }
 
+fn pane_slot(pane: u64, slot: usize) -> usize {
+    (((pane & 0xFFFF_FFFF) << 24) | ((slot as u64) & 0x00FF_FFFF)) as usize
+}
+
 impl Render for HeaderBand {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let (look, demo) = (&self.look, &self.demo);
+        let pane_id = demo.entity_id().as_u64();
         // No fill: the band's edge effect has only the rows behind it left to sample.
         let mut row = div()
             .w_full()
@@ -594,14 +618,16 @@ impl Render for HeaderBand {
                         .ok();
                 }
             })
-            .child(header_cell(look, None, demo))
-            .children((0..look.columns.len()).map(|index| header_cell(look, Some(index), demo)))
+            .child(header_cell(look, None, pane_id, demo))
+            .children(
+                (0..look.columns.len()).map(|index| header_cell(look, Some(index), pane_id, demo)),
+            )
             .child(div().w(px(PANE_INSET)).flex_none());
 
         // After every cell, so the hit test gives the grab zone to the divider, not the header.
         let mut boundary = look.name_w;
         for index in 0..=look.columns.len() {
-            row = row.child(divider(index, boundary, demo));
+            row = row.child(divider(index, boundary, pane_id, demo));
             boundary += look.columns.get(index).map_or(0., |spec| spec.width);
         }
 
@@ -621,8 +647,8 @@ impl Render for HeaderBand {
                     .bg(look.surface)
                     .child(overlay(look.wash))
                     .child(cell_body(
-                        "ng.finder.header.carried",
-                        "ng.finder.header.carried.sort",
+                        ("ng.finder.header.carried", pane_id as usize),
+                        ("ng.finder.header.carried.sort", pane_id as usize),
                         column,
                         look.sort == column,
                         look.ascending,
@@ -634,9 +660,9 @@ impl Render for HeaderBand {
     }
 }
 
-fn divider(index: usize, x: f32, demo: &WeakEntity<FinderDemo>) -> Stateful<Div> {
+fn divider(index: usize, x: f32, pane_id: u64, demo: &WeakEntity<FinderDemo>) -> Stateful<Div> {
     div()
-        .id(("ng.finder.divider", index))
+        .id(("ng.finder.divider", pane_slot(pane_id, index)))
         .absolute()
         .top_0()
         .bottom_0()
@@ -681,6 +707,7 @@ fn divider(index: usize, x: f32, demo: &WeakEntity<FinderDemo>) -> Stateful<Div>
 fn header_cell(
     look: &HeaderLook,
     index: Option<usize>,
+    pane_id: u64,
     demo: &WeakEntity<FinderDemo>,
 ) -> AnyElement {
     let (column, width) = match index {
@@ -688,14 +715,15 @@ fn header_cell(
         None => (Column::Name, look.name_w),
     };
     let slot = index.map_or(0, |index| index + 1);
+    let key = pane_slot(pane_id, slot);
     let cell = cell_body(
-        ("ng.finder.header.label", slot),
-        ("ng.finder.header.sort", slot),
+        ("ng.finder.header.label", key),
+        ("ng.finder.header.sort", key),
         column,
         look.sort == column,
         look.ascending,
     )
-    .id(("ng.finder.header", slot))
+    .id(("ng.finder.header", key))
     .on_click({
         let demo = demo.clone();
         move |_: &ClickEvent, _, cx| {
@@ -720,7 +748,7 @@ fn header_cell(
                 .top(px(SEP_TOP))
                 .w(px(1.))
                 .h(px(SEP_H))
-                .child(native_rule(("ng.finder.header.sep", slot))),
+                .child(native_rule(("ng.finder.header.sep", key))),
         )
     })
     .when(index.is_some(), |cell| {
@@ -740,7 +768,7 @@ fn header_cell(
         })
     });
     menus::attach(
-        ("ng.finder.header.menu", slot),
+        ("ng.finder.header.menu", key),
         menus::header(&look.columns, look.here),
         demo.clone(),
         cell.into_any_element(),
@@ -780,38 +808,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn squeeze_fits_four_properties_in_narrow_pane() {
+    fn rebalance_shortens_name_first_and_keeps_labels_readable() {
         let mut columns = vec![
             ColumnSpec::of(Column::Size),
             ColumnSpec::of(Column::Added),
             ColumnSpec::of(Column::Modified),
             ColumnSpec::of(Column::Kind),
         ];
-        let list_room = 420.;
-        let min_name = name_least(13., ICON_SMALL);
+        let compact_name = (crate::views::list::ICON_X + ICON_SMALL + 6. + 60.).round();
         let overhead = PANE_INSET + LAST_EXTRA;
-        let detail_sum: f32 = columns.iter().map(|spec| spec.width).sum();
-        let avail_for_details = list_room - overhead - min_name;
-        assert!(detail_sum > avail_for_details);
+        let list_room = 420.;
+        let desired_sum: f32 = columns.iter().map(|spec| spec.desired).sum();
+        let avail_for_details = (list_room - overhead - compact_name).max(0.);
+        assert!(desired_sum > avail_for_details);
 
         let floors: Vec<f32> = columns
             .iter()
-            .map(|spec| squeeze_min(spec.column).min(spec.width))
+            .map(|spec| label_min(spec.column).min(spec.desired))
             .collect();
         let floor_sum: f32 = floors.iter().sum();
         let target = avail_for_details.max(floor_sum);
         let reducible: f32 = columns
             .iter()
             .zip(&floors)
-            .map(|(spec, &floor)| (spec.width - floor).max(0.))
+            .map(|(spec, &floor)| (spec.desired - floor).max(0.))
             .sum();
-        let need = (detail_sum - target).clamp(0., reducible);
+        let need = (desired_sum - target).clamp(0., reducible);
         let ratio = need / reducible;
         for (spec, &floor) in columns.iter_mut().zip(&floors) {
-            let slack = (spec.width - floor).max(0.);
-            spec.width = (spec.width - slack * ratio).max(floor).round();
+            let slack = (spec.desired - floor).max(0.);
+            spec.width = (spec.desired - slack * ratio).max(floor).round();
         }
-        let total = min_name + columns.iter().map(|spec| spec.width).sum::<f32>() + overhead;
-        assert!(total <= list_room + 4., "total {total} should squeeze into {list_room}");
+        let total = compact_name + columns.iter().map(|spec| spec.width).sum::<f32>() + overhead;
+        assert!(total <= list_room + 4., "total {total} should fit in {list_room}");
+        // Every label stays at or above its non-truncating pill floor.
+        for (spec, &floor) in columns.iter().zip(&floors) {
+            assert!(
+                spec.width >= floor,
+                "{:?} width {} dropped below readable floor {}",
+                spec.column,
+                spec.width,
+                floor
+            );
+        }
     }
 }

@@ -1114,8 +1114,9 @@ impl FinderDemo {
         let (width, height) = (layout.width, layout.height);
         let inset = self.under_bars();
         let shift = self.icon_shift();
+        let pane_id = cx.entity_id().as_u64();
         let mut canvas = div()
-            .id("ng.finder.icons")
+            .id(("ng.finder.icons", pane_id as usize))
             .flex_1()
             .relative()
             // Runs on beneath the pane, but scrolls only as far as the pane's edge.
@@ -1165,8 +1166,9 @@ impl FinderDemo {
             });
             let info = options.info.then(|| item_info(&line.row)).flatten();
 
+            let tile_key = (((pane_id & 0xFFFF_FFFF) << 24) | ((index as u64) & 0x00FF_FFFF)) as usize;
             let tile = div()
-                .id(("ng.finder.tile", index))
+                .id(("ng.finder.tile", tile_key))
                 .absolute()
                 .left(at.x + shift.x)
                 .top(at.y + shift.y)

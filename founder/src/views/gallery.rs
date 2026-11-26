@@ -127,8 +127,12 @@ impl FinderDemo {
             self.shown_hero.set(Some(size));
         }
         self.report_scene(cx, self.here(), &lines, seen.clone(), strip.icon, previews);
+        let pane_id = cx.entity_id().as_u64();
+        let pane_slot = |index: usize| {
+            (((pane_id & 0xFFFF_FFFF) << 24) | ((index as u64) & 0x00FF_FFFF)) as usize
+        };
         let strip_row = div()
-            .id("ng.finder.filmstrip")
+            .id(("ng.finder.filmstrip", pane_id as usize))
             .h(px(strip.height()))
             .flex_none()
             .relative()
@@ -142,8 +146,9 @@ impl FinderDemo {
             .children(seen.clone().map(|index| {
                 let line = &lines[index];
                 let is_selected = self.selected.contains(&line.key);
+                let frame_key = pane_slot(index);
                 let cell = div()
-                    .id(("ng.finder.frame", index))
+                    .id(("ng.finder.frame", frame_key))
                     .absolute()
                     .left(px(strip.start(index)) + shift)
                     .top(px(strip.margin))
@@ -161,7 +166,7 @@ impl FinderDemo {
                     ))
                     .on_click(pick_on_click(line, this.clone()));
                 native_callout(
-                    ("ng.finder.strip.tip", index),
+                    ("ng.finder.strip.tip", frame_key),
                     line.row.display.clone(),
                     cell,
                 )
@@ -215,9 +220,15 @@ impl FinderDemo {
                 div()
                     .relative()
                     .flex_none()
-                    .child(tiles_menu("ng.finder.strip.menu", this, hit, strip_row))
+                    .child(tiles_menu(
+                        ("ng.finder.strip.menu", pane_id as usize),
+                        this,
+                        hit,
+                        strip_row,
+                    ))
                     .child(div().absolute().inset_0().child(
-                        native_scroll_bars("ng.finder.strip.scroll_bars").horizontal(&self.strip),
+                        native_scroll_bars(("ng.finder.strip.scroll_bars", pane_id as usize))
+                            .horizontal(&self.strip),
                     )),
             )
             .into_any_element()

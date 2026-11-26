@@ -99,6 +99,9 @@ enum What {
 #[derive(Clone, Debug)]
 struct Item {
     id: String,
+    /// If this entry is a Drive shortcut, its own Drive file id (while `id` is the target id).
+    /// Mutations (rename, move, trash, delete) act on the shortcut itself, never its target.
+    shortcut_id: Option<String>,
     what: What,
     size: u64,
     mtime: Option<u32>,
@@ -111,12 +114,17 @@ impl Item {
     fn place(what: What) -> Item {
         Item {
             id: String::new(),
+            shortcut_id: None,
             what,
             size: 0,
             mtime: None,
             drive: None,
             thumb: None,
         }
+    }
+
+    fn own_id(&self) -> &str {
+        self.shortcut_id.as_deref().unwrap_or(&self.id)
     }
 
     fn attrs(&self) -> Attrs {
@@ -298,10 +306,13 @@ fn numbered(name: &str, n: u32) -> String {
 fn item_of(file: &Value, drive: Option<&str>) -> Option<(String, Item)> {
     let name = file["name"].as_str()?.to_owned();
     let mut id = file["id"].as_str()?.to_owned();
+    let mut shortcut_id = None;
     let mut mime = file["mimeType"].as_str().unwrap_or_default();
     if mime == SHORTCUT {
-        // A shortcut stands in for its target, like an alias Finder resolves.
+        // A shortcut stands in for its target when browsing/opening, but keeps its own id for
+        // trashing/deleting/renaming so we never trash or rename the target.
         let target = &file["shortcutDetails"];
+        shortcut_id = Some(id);
         id = target["targetId"].as_str()?.to_owned();
         mime = target["targetMimeType"].as_str().unwrap_or_default();
     }
@@ -324,6 +335,7 @@ fn item_of(file: &Value, drive: Option<&str>) -> Option<(String, Item)> {
         name,
         Item {
             id,
+            shortcut_id,
             what,
             size: file["size"].as_str().and_then(|size| size.parse().ok()).unwrap_or(0),
             mtime,
@@ -448,17 +460,25 @@ impl Drive {
         let mut token = self.inner.token.lock();
         match &*token {
             Some(held) if held.until > Instant::now() => Ok(held.access.clone()),
-            _ => {
-                let fresh = auth::refresh(&self.inner.http, &self.inner.client, &self.inner.refresh)?;
-                let access = fresh.access.clone();
-                *token = Some(fresh);
-                Ok(access)
-            }
+            _ => match auth::refresh(&self.inner.http, &self.inner.client, &self.inner.refresh) {
+                Ok(fresh) => {
+                    let access = fresh.access.clone();
+                    *token = Some(fresh);
+                    Ok(access)
+                }
+                Err(Error::Connect(text)) if text == SIGNED_OUT => {
+                    *token = None;
+                    drop(token);
+                    self.disconnect();
+                    Err(Error::Connect(SIGNED_OUT.into()))
+                }
+                Err(error) => Err(error),
+            },
         }
     }
 
     /// One authorized request: a lapsed token is renewed once, rate limits and server errors
-    /// back off and retry, network drops retry twice.
+    /// back off and retry, transient network drops retry twice (offline fails fast).
     fn call(
         &self,
         method: &str,
@@ -466,13 +486,25 @@ impl Drive {
         headers: &[(&str, &str)],
         body: Option<&[u8]>,
     ) -> Result<Response, Error> {
+        self.call_with_timeout(method, url, headers, body, None)
+    }
+
+    fn call_with_timeout(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        timeout: Option<f64>,
+    ) -> Result<Response, Error> {
         let mut renewed = false;
         let mut tries = 0u32;
         loop {
             if self.inner.closed.load(Ordering::Relaxed) {
                 return Err(Error::Disconnected);
             }
-            let bearer = format!("Bearer {}", self.bearer()?);
+            let access = self.bearer()?;
+            let bearer = format!("Bearer {access}");
             let mut all = Vec::with_capacity(headers.len() + 1);
             all.push(("Authorization", bearer.as_str()));
             all.extend_from_slice(headers);
@@ -481,25 +513,36 @@ impl Drive {
                 url,
                 headers: &all,
                 body,
+                timeout,
             });
-            let backoff = |tries: u32| thread::sleep(Duration::from_millis(400 << tries));
+            let backoff = |tries: u32| thread::sleep(Duration::from_millis(300 << tries));
             match sent {
                 Err(error)
                     if tries < 2
                         && matches!(
                             error.kind(),
-                            io::ErrorKind::TimedOut | io::ErrorKind::NotConnected
+                            io::ErrorKind::TimedOut | io::ErrorKind::ConnectionReset
                         ) =>
                 {
+                    if self.inner.closed.load(Ordering::Relaxed) {
+                        return Err(Error::Disconnected);
+                    }
                     backoff(tries);
                     tries += 1;
                 }
                 Err(error) => return Err(Error::Io(error)),
                 Ok(response) if response.status == 401 && !renewed => {
                     renewed = true;
-                    *self.inner.token.lock() = None;
+                    // Only clear the cached token if another concurrent thread hasn't already refreshed it.
+                    let mut guard = self.inner.token.lock();
+                    if guard.as_ref().is_some_and(|held| held.access == access) {
+                        *guard = None;
+                    }
                 }
                 Ok(response) if tries < 4 && retryable(&response) => {
+                    if self.inner.closed.load(Ordering::Relaxed) {
+                        return Err(Error::Disconnected);
+                    }
                     backoff(tries);
                     tries += 1;
                 }
@@ -523,6 +566,9 @@ impl Drive {
         let mut files = Vec::new();
         let mut page: Option<String> = None;
         loop {
+            if self.inner.closed.load(Ordering::Relaxed) {
+                return Err(Error::Disconnected);
+            }
             let mut url = self.files(&format!(
                 "?q={}&fields={}&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true",
                 escape(q),
@@ -549,6 +595,9 @@ impl Drive {
         let mut drives = Vec::new();
         let mut page: Option<String> = None;
         loop {
+            if self.inner.closed.load(Ordering::Relaxed) {
+                return Err(Error::Disconnected);
+            }
             let mut url = self.url(&format!(
                 "/drive/v3/drives?pageSize={limit}&fields=nextPageToken,drives(id,name)"
             ));
@@ -694,7 +743,8 @@ impl Drive {
 
     fn movable(&self, path: &str) -> Result<Item, Error> {
         let item = self.resolve(path)?;
-        if item.id.is_empty() || item.id == self.inner.root || item.drive.as_deref() == Some(&item.id) {
+        let own = item.own_id();
+        if own.is_empty() || own == self.inner.root || item.drive.as_deref() == Some(own) {
             return Err(status(PERMISSION_DENIED, "This item can’t be changed."));
         }
         Ok(item)
@@ -706,7 +756,7 @@ impl Drive {
         let item = self.movable(&path)?;
         let response = self.call(
             "DELETE",
-            &self.files(&format!("/{}?supportsAllDrives=true", escape(&item.id))),
+            &self.files(&format!("/{}?supportsAllDrives=true", escape(item.own_id()))),
             &[],
             None,
         )?;
@@ -725,7 +775,7 @@ impl Drive {
         let item = self.movable(&path)?;
         self.json(
             "PATCH",
-            &self.files(&format!("/{}?supportsAllDrives=true&fields=id", escape(&item.id))),
+            &self.files(&format!("/{}?supportsAllDrives=true&fields=id", escape(item.own_id()))),
             Some(&json!({"trashed": true})),
         )?;
         self.inner.tree.lock().forget(&path);
@@ -747,7 +797,7 @@ impl Drive {
         let (new_dir, name) = parent_of(&to);
         let mut url = self.files(&format!(
             "/{}?supportsAllDrives=true&fields={}",
-            escape(&item.id),
+            escape(item.own_id()),
             escape(FIELDS)
         ));
         if old_dir != new_dir {
@@ -768,7 +818,7 @@ impl Drive {
         let item = self.movable(&path)?;
         let changed = self.json(
             "PATCH",
-            &self.files(&format!("/{}?supportsAllDrives=true&fields={}", escape(&item.id), escape(FIELDS))),
+            &self.files(&format!("/{}?supportsAllDrives=true&fields={}", escape(item.own_id()), escape(FIELDS))),
             Some(&json!({"modifiedTime": format_time(mtime.into())})),
         )?;
         let (dir, name) = parent_of(&path);
@@ -868,7 +918,7 @@ impl Drive {
             }
             None => &[],
         };
-        let response = self.call("GET", &url, headers, None)?;
+        let response = self.call_with_timeout("GET", &url, headers, None, Some(90.))?;
         match response.status {
             200 | 206 => Ok(response.body),
             416 => Ok(Vec::new()),
@@ -1008,23 +1058,49 @@ impl Drive {
     }
 
     /// Google's own rendering of the item, `pixels` on its longer side, when it has one: no
-    /// part of the file itself is read.
+    /// part of the file itself is read. Refreshes an expired `thumbnailLink` once automatically.
     pub fn thumbnail(&self, remote: &str, pixels: u32) -> Result<Option<Vec<u8>>, Error> {
-        let item = self.resolve(remote)?;
-        let Some(link) = item.thumb else {
+        let remote = norm(remote);
+        let item = self.resolve(&remote)?;
+        let Some(mut link) = item.thumb.clone() else {
             return Ok(None);
         };
-        let base = match link.rfind("=s") {
-            Some(at) if link[at + 2..].bytes().all(|b| b.is_ascii_digit()) => &link[..at],
-            _ => link.as_str(),
-        };
-        // `-rj`: always a JPEG, which is what the app caches thumbnails as.
-        let response = self.call("GET", &format!("{base}=s{pixels}-rj"), &[], None)?;
-        match response.status {
-            200 if !response.body.is_empty() => Ok(Some(response.body)),
-            404 => Ok(None),
-            200 => Ok(None),
-            _ => Err(error_of(&response)),
+        let mut refreshed = false;
+        loop {
+            let base = match link.rfind("=s") {
+                Some(at) if link[at + 2..].bytes().all(|b| b.is_ascii_digit()) => &link[..at],
+                _ => link.as_str(),
+            };
+            // `-rj`: always a JPEG, which is what the app caches thumbnails as.
+            let response = self.call("GET", &format!("{base}=s{pixels}-rj"), &[], None)?;
+            match response.status {
+                200 if !response.body.is_empty() => return Ok(Some(response.body)),
+                200 => return Ok(None),
+                403 | 404 | 410 if !refreshed && !item.id.is_empty() => {
+                    refreshed = true;
+                    let url = self.files(&format!(
+                        "/{}?fields=thumbnailLink&supportsAllDrives=true",
+                        escape(&item.id)
+                    ));
+                    let fresh = self
+                        .json("GET", &url, None)
+                        .ok()
+                        .and_then(|reply| reply["thumbnailLink"].as_str().map(str::to_owned));
+                    let Some(next) = fresh else {
+                        return Ok(None);
+                    };
+                    if next == link {
+                        return Ok(None);
+                    }
+                    let (dir, name) = parent_of(&remote);
+                    let mut updated = item.clone();
+                    updated.thumb = Some(next.clone());
+                    self.inner.tree.lock().add(dir, name, updated);
+                    link = next;
+                }
+                404 | 410 => return Ok(None),
+                _ => return Err(error_of(&response)),
+            }
         }
     }
 
@@ -1095,7 +1171,8 @@ impl Drive {
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
         let url = format!("{base}?uploadType=multipart&supportsAllDrives=true&fields={}", escape(FIELDS));
         let kind = format!("multipart/related; boundary={boundary}");
-        let response = self.call(method, &url, &[("Content-Type", &kind)], Some(&body))?;
+        let response =
+            self.call_with_timeout(method, &url, &[("Content-Type", &kind)], Some(&body), Some(90.))?;
         answer(response)
     }
 
@@ -1127,7 +1204,9 @@ impl Drive {
             .location
             .ok_or_else(|| Error::Protocol("Google Drive opened no upload session".into()))?;
         let mut buffer = vec![0; CHUNK as usize];
-        let mut sent = 0;
+        let mut sent = 0u64;
+        let mut stalls = 0u32;
+        let mut recoveries = 0u32;
         loop {
             if !progress(sent, size) {
                 let _ = self.call("DELETE", &session, &[], None);
@@ -1137,16 +1216,61 @@ impl Drive {
             let chunk = &mut buffer[..len as usize];
             file.read_exact_at(chunk, sent)?;
             let range = format!("bytes {sent}-{}/{size}", sent + len - 1);
-            let response = self.call("PUT", &session, &[("Content-Range", &range)], Some(chunk))?;
+            let attempt = self.call_with_timeout(
+                "PUT",
+                &session,
+                &[("Content-Range", &range)],
+                Some(chunk),
+                Some(90.),
+            );
+            let response = match attempt {
+                Ok(response) => response,
+                Err(Error::Io(ref error))
+                    if recoveries < 3
+                        && matches!(
+                            error.kind(),
+                            io::ErrorKind::TimedOut | io::ErrorKind::ConnectionReset
+                        ) =>
+                {
+                    // Query how many bytes Google Drive actually committed and resume from there.
+                    recoveries += 1;
+                    let probe = format!("bytes */{size}");
+                    let status = self.call("PUT", &session, &[("Content-Range", &probe)], Some(&[]))?;
+                    match status.status {
+                        200 | 201 => return answer(status),
+                        308 => {
+                            sent = status
+                                .range
+                                .as_deref()
+                                .and_then(|r| r.rsplit('-').next()?.parse::<u64>().ok())
+                                .map_or(0, |last| last + 1);
+                            continue;
+                        }
+                        _ => return Err(error_of(&status)),
+                    }
+                }
+                Err(error) => return Err(error),
+            };
             match response.status {
                 200 | 201 => return answer(response),
                 // Drive says how much it has; resume from there.
                 308 => {
-                    sent = response
+                    let next = response
                         .range
                         .as_deref()
                         .and_then(|range| range.rsplit('-').next()?.parse::<u64>().ok())
-                        .map_or(0, |last| last + 1)
+                        .map_or(0, |last| last + 1);
+                    if next <= sent {
+                        stalls += 1;
+                        if stalls >= 3 {
+                            return Err(Error::Protocol(
+                                "Google Drive upload stalled without advancing.".into(),
+                            ));
+                        }
+                    } else {
+                        stalls = 0;
+                    }
+                    sent = next;
                 }
                 _ => return Err(error_of(&response)),
             }
@@ -1189,4 +1313,27 @@ fn error_of(response: &Response) -> Error {
         _ => FAILURE,
     };
     Error::Status { code, message }
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::*;
+
+    #[test]
+    fn shortcut_preserves_own_id_for_mutations_and_target_id_for_browsing() {
+        let json = json!({
+            "id": "shortcut-123",
+            "name": "Shared Project",
+            "mimeType": SHORTCUT,
+            "shortcutDetails": {
+                "targetId": "target-folder-999",
+                "targetMimeType": FOLDER
+            }
+        });
+        let (name, item) = item_of(&json, None).expect("shortcut parsed");
+        assert_eq!(name, "Shared Project");
+        assert_eq!(item.id, "target-folder-999");
+        assert_eq!(item.own_id(), "shortcut-123");
+        assert_eq!(item.what, What::Folder);
+    }
 }

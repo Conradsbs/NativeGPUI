@@ -22,6 +22,7 @@ const BATCH: usize = 16;
 const SLICE: Duration = Duration::from_millis(4);
 const KEPT_BYTES: usize = 48 << 20;
 const FRESH: u64 = 8;
+const ASKED_TTL: Duration = Duration::from_secs(2);
 
 pub(crate) const FIRST_ROWS: usize = 64;
 const PREPARE: Duration = Duration::from_millis(60);
@@ -55,7 +56,7 @@ struct State {
     kept_changed: Vec<Key>,
     sizes: HashMap<FileType<'static>, Vec<u32>>,
     per_file_bytes: usize,
-    asked: HashMap<Key, (u64, usize)>,
+    asked: HashMap<Key, (Instant, usize)>,
     asks: usize,
     waited: u64,
     busy: HashMap<Key, bool>,
@@ -237,14 +238,16 @@ fn lane(keys: &[Key], next: &AtomicUsize, drawn: &mpsc::Sender<()>, until: Insta
 }
 
 pub(crate) fn draw_wanted(demo: &Entity<FinderDemo>, cx: &mut App) {
-    let prepared = PREPARED
-        .try_lock()
-        .map(|mut prepared| std::mem::take(&mut *prepared))
-        .unwrap_or_default();
+    let prepared = {
+        let mut prepared = PREPARED.lock();
+        std::mem::take(&mut *prepared)
+    };
+    let now = Instant::now();
     let dropped = STATE.with_borrow_mut(|state| {
         state.frame += 1;
-        let stale = state.frame.saturating_sub(FRESH);
-        state.asked.retain(|_, (frame, _)| *frame >= stale);
+        state
+            .asked
+            .retain(|_, (at, _)| now.saturating_duration_since(*at) < ASKED_TTL);
         let dropped = state.refresh();
         for (key, icon) in prepared {
             if !state.held.contains_key(&key) {
@@ -295,12 +298,18 @@ fn start(demo: WeakEntity<FinderDemo>, cx: &mut App) {
                     .await;
                 let (shown, dropped) =
                     STATE.with_borrow_mut(|state| state.land(drawn, generation, for_screen));
-                let alive = demo.update(cx, |_, cx| {
+                let alive = demo.update(cx, |this, cx| {
                     for image in dropped {
                         cx.drop_image(image, None);
                     }
                     if shown {
                         cx.notify();
+                        if let Some(peer) = this.peer.clone() {
+                            peer.update(cx, |_, cx| cx.notify());
+                        }
+                        if let Some(host) = this.above.as_ref().and_then(WeakEntity::upgrade) {
+                            host.update(cx, |_, cx| cx.notify());
+                        }
                     }
                 });
                 next = alive.ok().and_then(|()| {
@@ -339,7 +348,7 @@ impl State {
             return held.icon.clone();
         }
         self.asks += 1;
-        self.asked.insert(key, (frame, self.asks));
+        self.asked.insert(key, (Instant::now(), self.asks));
         self.waited = frame;
         if self.busy.get(&key) != Some(&true) {
             WAITING.store(true, Ordering::Relaxed);
@@ -393,7 +402,7 @@ impl State {
     }
 
     fn pick(&mut self, free: usize) -> Option<Job> {
-        let mut shown: Vec<(Key, (u64, usize))> = self
+        let mut shown: Vec<(Key, (Instant, usize))> = self
             .asked
             .iter()
             .filter(|(key, _)| self.busy.get(key) != Some(&true))
@@ -402,7 +411,7 @@ impl State {
         let job = if shown.is_empty() {
             self.ahead_job()
         } else {
-            shown.sort_unstable_by_key(|(_, (frame, order))| (Reverse(*frame), *order));
+            shown.sort_unstable_by_key(|(_, (at, order))| (Reverse(*at), *order));
             // Dealt like cards: the service renders cold icons in arrival order, top down.
             let keys = shown
                 .into_iter()
@@ -463,7 +472,8 @@ impl State {
                 self.busy.remove(&key);
             }
             if generation == self.generation {
-                shown |= self.asked.remove(&key).is_some();
+                let was_asked = self.asked.remove(&key).is_some();
+                shown |= was_asked || for_screen;
                 self.keep(key, icon);
             }
         }

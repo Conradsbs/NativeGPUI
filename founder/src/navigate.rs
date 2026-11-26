@@ -189,6 +189,8 @@ const FILES_AND_FOLDERS: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders";
 const FULL_DISK_ACCESS: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles";
+const APP_MANAGEMENT: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_AppManagement";
 
 fn app_name() -> String {
     use objc2_foundation::{NSBundle, NSString};
@@ -218,6 +220,14 @@ fn shielded(id: &str, error: &std::io::Error) -> Option<Shielded> {
     };
     let path = Path::new(id);
     let home = home();
+    if crate::ops::elevated::is_app_bundle(path) {
+        return Some(Shielded {
+            pane: APP_MANAGEMENT,
+            detail: format!(
+                "To allow accessing or updating apps, open System Settings > Privacy & Security > App Management, and turn on {app}."
+            ),
+        });
+    }
     let in_home = |name: &str| path.starts_with(home.join(name));
     // `/Volumes/Macintosh HD` leads back to `/`: only another volume stays under `/Volumes`.
     let other_volume = std::fs::canonicalize(path).is_ok_and(|real| real.starts_with("/Volumes"));

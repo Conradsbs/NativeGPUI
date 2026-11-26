@@ -45,6 +45,7 @@ pub(super) fn tint(shared: &Shared, item: &AnyObject) -> Option<Retained<NSTintC
     match shared.model.borrow().node(Shared::key_of_item(item))?.icon {
         Some(
             SidebarIcon::TintedSymbol(_, color)
+            | SidebarIcon::TintedSymbolOrFallback(_, _, color)
             | SidebarIcon::TintedSymbolOrResource(_, _, color)
             | SidebarIcon::TintedSvg(_, color),
         ) => Some(NSTintConfiguration::tintConfigurationWithFixedColor(

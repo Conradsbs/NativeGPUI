@@ -189,6 +189,7 @@ pub fn revoke(client: &Client, refresh: &str) {
         url: &url,
         headers: &headers,
         body: Some(b""),
+        timeout: Some(15.),
     });
 }
 
@@ -201,6 +202,7 @@ fn token_call(http: &Http, client: &Client, pairs: &[(&str, &str)]) -> Result<Va
         url: &url,
         headers: &headers,
         body: Some(body.as_bytes()),
+        timeout: Some(20.),
     })?;
     let reply: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
     if response.status == 200 {

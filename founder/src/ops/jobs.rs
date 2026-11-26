@@ -67,10 +67,10 @@ pub(crate) enum Record {
 pub(crate) struct JobRow {
     id: Id,
     op: Op,
-    conflict: Conflict,
-    after: After,
-    record: Record,
-    sound: Option<Sound>,
+    pub(super) conflict: Conflict,
+    pub(super) after: After,
+    pub(super) record: Record,
+    pub(super) sound: Option<Sound>,
     began: Instant,
     progress: Option<Progress>,
     failed: Option<Failed>,
@@ -489,8 +489,10 @@ impl FinderDemo {
                             if row.after == After::Rename {
                                 self.typed_ahead = None;
                             }
-                            self.undo_left(&row, row.op.clone());
-                            self.complain(&err.to_string());
+                            if !self.handle_permission_denied(&row, row.op.clone(), &err, cx) {
+                                self.undo_left(&row, row.op.clone());
+                                self.complain(&err.to_string());
+                            }
                         }
                     }
                 }
@@ -503,11 +505,16 @@ impl FinderDemo {
                     let Some(row) = self.take_job(Id::Local(job)) else {
                         continue;
                     };
-                    if let Some(left) = left {
-                        self.undo_left(&row, left);
-                    }
                     self.finish(&row, done, cx);
-                    self.complain(&error.to_string());
+                    let handled = left
+                        .as_ref()
+                        .is_some_and(|op| self.handle_permission_denied(&row, op.clone(), &error, cx));
+                    if !handled {
+                        if let Some(left) = left {
+                            self.undo_left(&row, left);
+                        }
+                        self.complain(&error.to_string());
+                    }
                 }
                 Event::Cancelled { job, done } => {
                     let Some(row) = self.take_job(Id::Local(job)) else {
@@ -549,6 +556,16 @@ impl FinderDemo {
         if failures.is_empty() || end == End::Cancelled {
             return;
         }
+        if failures
+            .iter()
+            .all(|f| f.error.kind() == ErrorKind::PermissionDenied)
+        {
+            if let Some(left_op) = left.as_ref() {
+                if self.handle_permission_denied(&row, left_op.clone(), &failures[0].error, cx) {
+                    return;
+                }
+            }
+        }
         row.failed = Some(Failed {
             failures,
             retry: left,
@@ -556,6 +573,23 @@ impl FinderDemo {
         });
         self.jobs.push(row);
         cx.defer(crate::progress_window::reveal);
+    }
+
+    pub(super) fn finish_elevated(
+        &mut self,
+        op: Op,
+        conflict: Conflict,
+        after: After,
+        record: Record,
+        sound: Option<Sound>,
+        done: Done,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(sound) = sound.filter(|_| !done.results.is_empty()) {
+            sound.play();
+        }
+        let synthetic = JobRow::new(Id::Remote(0), op, conflict, after, record, sound);
+        self.finish(&synthetic, done, cx);
     }
 
     /// No journal entry: a server change is not undone.

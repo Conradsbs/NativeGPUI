@@ -518,6 +518,10 @@ impl Run {
                     self.shift(landing(&items, |from| Ok((trash(from)?, "")))?);
                 }
             }
+            Op::DeleteImmediately(items) => {
+                let places: Vec<Place> = items.iter().map(|item| place(item)).collect::<Result<_, _>>()?;
+                self.purge(places);
+            }
             Op::Rename { path, name } => {
                 finder_fs::ops::check_name(&name)?;
                 let from = place(&path)?;
@@ -557,6 +561,56 @@ impl Run {
                 if !self.failed(&at, &at, error) {
                     return;
                 }
+            } else {
+                super::listings::forget_listings(&at.id().to_string_lossy());
+            }
+            self.state.progress.lock().items_done += 1;
+        }
+    }
+
+    /// Permanent deletion on Google Drive (single API call per item/folder) or SFTP (bottom-up tree delete).
+    fn purge(&mut self, places: Vec<Place>) {
+        self.state.progress.lock().items_total = places.len() as u64;
+        for at in places {
+            if self.cancelled() {
+                return;
+            }
+            if let Place::There { server, path, .. } = &at {
+                if let Some(drive) = server.drive() {
+                    if let Err(error) = once(|| drive.remove(path)) {
+                        if !self.failed(&at, &at, error) {
+                            return;
+                        }
+                    } else {
+                        super::listings::forget_listings(&at.id().to_string_lossy());
+                    }
+                    self.state.progress.lock().items_done += 1;
+                    continue;
+                }
+            }
+            let mut steps = Vec::new();
+            if let Err(error) = self.walk(0, &at, &at, None, &mut steps) {
+                if !self.failed(&at, &at, error) {
+                    return;
+                }
+                continue;
+            }
+            let mut ok = true;
+            for step in steps.iter().rev() {
+                if self.cancelled() {
+                    return;
+                }
+                let folder = step.size.is_none() && !step.link;
+                if let Err(error) = once(|| step.from.delete(folder)) {
+                    ok = false;
+                    if !self.failed(&step.from, &step.from, error) {
+                        return;
+                    }
+                    break;
+                }
+            }
+            if ok {
+                super::listings::forget_listings(&at.id().to_string_lossy());
             }
             self.state.progress.lock().items_done += 1;
         }
@@ -575,7 +629,10 @@ impl Run {
                 _ => Err(Error::Protocol("not on a server".into())),
             });
             match renamed {
-                Ok(()) => self.ended.results.push(to.id()),
+                Ok(()) => {
+                    super::listings::forget_listings(&from.id().to_string_lossy());
+                    self.ended.results.push(to.id());
+                }
                 Err(error) => {
                     if !self.failed(&from, &to, error) {
                         return;

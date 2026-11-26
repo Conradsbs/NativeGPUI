@@ -1,5 +1,6 @@
 pub(crate) mod clipboard;
 pub(crate) mod conflicts;
+pub(crate) mod elevated;
 pub(crate) mod jobs;
 pub(crate) mod put_back;
 pub(crate) mod undo;
@@ -125,7 +126,7 @@ impl FinderDemo {
         let mut dirs = Vec::new();
         for dir in touched.iter().map(PathBuf::as_path).chain(landed) {
             let dir = intern_path(dir);
-            crate::remote::forget_listings(dir);
+            crate::remote::forget_listing(dir);
             self.read_folder(dir, cx);
             dirs.push(dir);
         }

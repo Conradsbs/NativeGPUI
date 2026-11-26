@@ -236,8 +236,14 @@ pub(super) fn fresh(local: &Path, row: &Row, whole: bool) -> bool {
 
 fn current(local: &Path, bytes: Option<u64>, modified: f64) -> bool {
     fs::metadata(local).ok().is_some_and(|meta| {
-        bytes.is_none_or(|bytes| meta.len() == bytes)
-            && meta.modified().ok().map(reference_seconds) == Some(modified)
+        let size_ok = bytes.is_none_or(|bytes| meta.len() == bytes);
+        let mtime_ok = !modified.is_finite()
+            || meta
+                .modified()
+                .ok()
+                .map(reference_seconds)
+                .is_some_and(|disk| (disk - modified).abs() < 1.0);
+        size_ok && mtime_ok
     })
 }
 
