@@ -1585,6 +1585,12 @@ impl ToolbarDelegate {
                 );
                 item.setLabel(&worded(&label));
                 item.setDelegate(Some(ProtocolObject::from_ref(self)));
+                // AppKit draws its own share symbol unless the app draws one.
+                let share =
+                    crate::glyphs::glyph("square.and.arrow.up", TOOLBAR_GLYPH_POINTS, 0., None);
+                if let Some(image) = share {
+                    item.setImage(Some(&image));
+                }
                 Retained::into_super(item)
             }
             ToolbarItem::Separator { divider, .. } => {
