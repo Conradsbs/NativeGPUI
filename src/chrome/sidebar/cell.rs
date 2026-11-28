@@ -311,21 +311,23 @@ impl EjectButton {
         let eject: Retained<Self> = unsafe { msg_send![super(this), init] };
         eject.setBordered(false);
         eject.setImagePosition(NSCellImagePosition::ImageOnly);
-        eject.setImage(
+        let symbol = || {
             NSImage::imageWithSystemSymbolName_accessibilityDescription(
                 ns_string!("eject.fill"),
                 Some(ns_string!("Eject")),
+            )?
+            .imageWithSymbolConfiguration(
+                &NSImageSymbolConfiguration::configurationWithTextStyle_scale(
+                    unsafe { NSFontTextStyleBody },
+                    NSImageSymbolScale::Small,
+                ),
             )
-            .and_then(|image| {
-                image.imageWithSymbolConfiguration(
-                    &NSImageSymbolConfiguration::configurationWithTextStyle_scale(
-                        unsafe { NSFontTextStyleBody },
-                        NSImageSymbolScale::Small,
-                    ),
-                )
-            })
-            .as_deref(),
-        );
+        };
+        let glyph = crate::glyphs::glyph("eject.fill", 11., 0., None);
+        if let Some(glyph) = &glyph {
+            glyph.setAccessibilityDescription(Some(ns_string!("Eject")));
+        }
+        eject.setImage(glyph.or_else(symbol).as_deref());
         let area = unsafe {
             NSTrackingArea::initWithRect_options_owner_userInfo(
                 NSTrackingArea::alloc(),
@@ -824,6 +826,17 @@ fn file_icon_image(path: &SharedString, points: f64) -> Option<Retained<NSImage>
 }
 
 fn icon_image(icon: &SidebarIcon, points: f64) -> Option<Retained<NSImage>> {
+    let named = match icon {
+        SidebarIcon::Symbol(name)
+        | SidebarIcon::TintedSymbol(name, _)
+        | SidebarIcon::SymbolOrResource(name, _) => Some(name),
+        _ => None,
+    };
+    // The glyph fills the row's icon square, as the symbol's drawing does.
+    let glyph = named.and_then(|name| crate::glyphs::glyph(name, points / 1.3, 0., None));
+    if glyph.is_some() {
+        return glyph;
+    }
     match icon {
         SidebarIcon::Symbol(name) | SidebarIcon::TintedSymbol(name, _) => system_symbol(name),
         SidebarIcon::SymbolOrFallback(name, fallback)

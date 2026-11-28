@@ -186,6 +186,9 @@ fn ns(text: &str) -> Retained<NSString> {
 }
 
 fn symbol(name: &str, points: f64, color: Option<&NSColor>) -> Option<Retained<NSImage>> {
+    if let Some(glyph) = native_gpui::glyphs::glyph(name, points, 0., color) {
+        return Some(glyph);
+    }
     let image = system_symbol(name)?;
     let mut look = NSImageSymbolConfiguration::configurationWithPointSize_weight(points, 0.);
     if let Some(color) = color {

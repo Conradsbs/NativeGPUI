@@ -301,6 +301,9 @@ impl Chevron {
 }
 
 fn symbol() -> Option<Retained<NSImage>> {
+    if let Some(glyph) = native_gpui::glyphs::glyph("chevron.right", CHEVRON, 0.4, None) {
+        return Some(glyph);
+    }
     let name = NSString::from_str("chevron.right");
     let configuration = NSImageSymbolConfiguration::configurationWithPointSize_weight_scale(
         CHEVRON,

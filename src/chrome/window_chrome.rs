@@ -1763,7 +1763,14 @@ impl ToolbarDelegate {
     }
 }
 
+/// A toolbar draws its symbols a size up from the system font.
+const TOOLBAR_GLYPH_POINTS: f64 = 14.;
+
 fn symbol_image(symbol: &str, label: &str) -> Option<Retained<NSImage>> {
+    if let Some(glyph) = crate::glyphs::glyph(symbol, TOOLBAR_GLYPH_POINTS, 0., None) {
+        glyph.setAccessibilityDescription(Some(&NSString::from_str(label)));
+        return Some(glyph);
+    }
     tokens::sf_symbol(symbol, tokens::system_font_size(), FontWeight::NORMAL)?;
     NSImage::imageWithSystemSymbolName_accessibilityDescription(
         &NSString::from_str(symbol),

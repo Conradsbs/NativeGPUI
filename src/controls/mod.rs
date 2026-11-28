@@ -140,10 +140,7 @@ fn nsstring_is(text: &NSString, want: &str) -> bool {
 }
 
 fn symbol_image(name: &str, description: Option<&str>) -> Option<Retained<NSImage>> {
-    NSImage::imageWithSystemSymbolName_accessibilityDescription(
-        &NSString::from_str(name),
-        description.map(NSString::from_str).as_deref(),
-    )
+    crate::glyphs::symbol_or_glyph(name, description)
 }
 
 fn bool_handler(handler: impl Fn(&bool, &mut Window, &mut App) + 'static) -> NativeHandler {

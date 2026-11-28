@@ -2071,8 +2071,12 @@ fn tools_control(mtm: MainThreadMarker) -> Retained<NSSegmentedControl> {
         (ns_string!("minus"), ns_string!("Remove")),
         (ns_string!("ellipsis.circle"), ns_string!("Action")),
     ]) {
-        let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(symbol, Some(tip))
-            .and_then(|image| image.imageWithSymbolConfiguration(&config));
+        let image = native_gpui::glyphs::glyph(&symbol.to_string(), 11., 0., None)
+            .inspect(|glyph| glyph.setAccessibilityDescription(Some(tip)))
+            .or_else(|| {
+                NSImage::imageWithSystemSymbolName_accessibilityDescription(symbol, Some(tip))
+                    .and_then(|image| image.imageWithSymbolConfiguration(&config))
+            });
         control.setImage_forSegment(image.as_deref(), at);
         control.setToolTip_forSegment(Some(tip), at);
         control.setEnabled_forSegment(false, at);

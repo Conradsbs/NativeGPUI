@@ -37,6 +37,7 @@ pub use materials::*;
 pub use quicklook::*;
 pub use services::services_selection;
 pub use surfaces::*;
+pub use system::glyphs;
 pub use system::thumbnails;
 pub use system::tokens;
 pub use system::wording::set_wording;

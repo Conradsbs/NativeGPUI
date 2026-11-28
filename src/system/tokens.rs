@@ -658,6 +658,16 @@ pub enum SymbolColor {
 }
 
 impl SymbolColor {
+    /// The one colour a single-layer glyph takes for this configuration.
+    fn glyph_color(&self) -> Option<Retained<NSColor>> {
+        match self {
+            SymbolColor::Raw | SymbolColor::Multicolor => None,
+            SymbolColor::Label => Some(SystemColor::Label.ns_color()),
+            SymbolColor::Hierarchical(c) => Some(c.ns_color()),
+            SymbolColor::Palette(colors) => colors.first().map(|c| c.ns_color()),
+        }
+    }
+
     fn ns_configuration(&self) -> Option<Retained<NSImageSymbolConfiguration>> {
         match self {
             SymbolColor::Raw => None,
@@ -795,6 +805,20 @@ fn rasterize_symbol(
     appearance: Appearance,
     scale: f32,
 ) -> Option<Symbol> {
+    if let Some(glyph) = crate::glyphs::glyph(
+        name,
+        f32::from(size) as f64,
+        ns_font_weight(weight),
+        color.glyph_color().as_deref(),
+    ) {
+        return with_appearance(appearance, || {
+            symbol(
+                &[(&*glyph, NSCompositingOperation::SourceOver)],
+                glyph.size(),
+                scale,
+            )
+        });
+    }
     let base = NSImage::imageWithSystemSymbolName_accessibilityDescription(
         &NSString::from_str(name),
         None,

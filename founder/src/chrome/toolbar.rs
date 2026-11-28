@@ -222,9 +222,13 @@ fn group_glyph() -> Retained<NSImage> {
     image
 }
 
+fn airdrop_glyph() -> Option<Retained<NSImage>> {
+    native_gpui::glyphs::glyph("airdrop", 14., 0., None).or_else(|| system_symbol("airdrop"))
+}
+
 thread_local! {
     static GLYPHS: (Option<Retained<NSImage>>, Retained<NSImage>) =
-        (system_symbol("airdrop").or_else(airdrop_art), group_glyph());
+        (airdrop_glyph().or_else(airdrop_art), group_glyph());
 }
 
 fn finish_item(item: &NSToolbarItem) {

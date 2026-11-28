@@ -147,9 +147,14 @@ impl NativeImage {
 hosted_element!(NativeImage);
 
 fn configured_symbol((name, size, weight): &SymbolKey) -> Option<Retained<NSImage>> {
+    let (points, weight) = (f32::from_bits(*size), FontWeight(f32::from_bits(*weight)));
+    let glyph = crate::glyphs::glyph(name, f64::from(points), ns_font_weight(weight), None);
+    if glyph.is_some() {
+        return glyph;
+    }
     let configuration = NSImageSymbolConfiguration::configurationWithPointSize_weight_scale(
-        f64::from(f32::from_bits(*size)),
-        ns_font_weight(FontWeight(f32::from_bits(*weight))),
+        f64::from(points),
+        ns_font_weight(weight),
         NSImageSymbolScale::Medium,
     );
     symbol_image(name, None)?.imageWithSymbolConfiguration(&configuration)

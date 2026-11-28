@@ -464,7 +464,9 @@ fn row_icon(shown: Shown, key: bool, y: f32) -> Div {
     let named = NSString::from_str(&name);
     let Some(image) = NSImage::imageNamed(&named).or_else(|| {
         let look = NSImageSymbolConfiguration::configurationWithPointSize_weight(13., 0.);
-        let image = system_symbol(symbol)?.imageWithSymbolConfiguration(&look)?;
+        let image = native_gpui::glyphs::glyph(symbol, 13., 0., None).or_else(|| {
+            system_symbol(symbol)?.imageWithSymbolConfiguration(&look)
+        })?;
         image.setName(Some(&named));
         Some(image)
     }) else {

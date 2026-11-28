@@ -20,6 +20,7 @@ mod fold;
 mod form;
 mod frame;
 mod fsearch;
+mod glyphs;
 mod icon_well;
 mod icons;
 mod info;
@@ -97,6 +98,7 @@ fn main() {
         std::borrow::Cow::Owned(said) => Some(said),
         std::borrow::Cow::Borrowed(_) => None,
     });
+    native_gpui::glyphs::use_glyphs(glyphs::lunicon);
     keep::skip_appkit_restore();
     let application = gpui_platform::application();
     application.on_open_urls(file_viewer::arrived);
