@@ -826,14 +826,19 @@ fn file_icon_image(path: &SharedString, points: f64) -> Option<Retained<NSImage>
 }
 
 fn icon_image(icon: &SidebarIcon, points: f64) -> Option<Retained<NSImage>> {
-    let named = match icon {
+    let named: &[&SharedString] = match icon {
         SidebarIcon::Symbol(name)
         | SidebarIcon::TintedSymbol(name, _)
-        | SidebarIcon::SymbolOrResource(name, _) => Some(name),
-        _ => None,
+        | SidebarIcon::SymbolOrResource(name, _)
+        | SidebarIcon::TintedSymbolOrResource(name, _, _) => &[name],
+        SidebarIcon::SymbolOrFallback(name, fallback)
+        | SidebarIcon::TintedSymbolOrFallback(name, fallback, _) => &[name, fallback],
+        _ => &[],
     };
     // The glyph fills the row's icon square, as the symbol's drawing does.
-    let glyph = named.and_then(|name| crate::glyphs::glyph(name, points / 1.3, 0., None));
+    let glyph = named
+        .iter()
+        .find_map(|name| crate::glyphs::glyph(name, points / 1.3, 0., None));
     if glyph.is_some() {
         return glyph;
     }

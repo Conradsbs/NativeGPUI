@@ -4,7 +4,7 @@ use std::ptr::NonNull;
 use block2::RcBlock;
 use finder_fs::folder_icon::{self, Decoration};
 use finder_fs::tags::Tag;
-use finder_fs::words::{customize as said, symbol_label};
+use finder_fs::words::customize as said;
 use gpui::{App, Bounds, Context, Pixels, Point, SharedString, Window, point, px, size};
 use native_gpui::sidebar::{emoji_preview, svg_image, system_symbol};
 use native_gpui::surfaces::SurfaceEdge;
@@ -13,22 +13,24 @@ use native_gpui::{
 };
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
-use objc2::{MainThreadOnly, msg_send};
+use objc2::{AnyThread, MainThreadOnly, msg_send};
 use objc2_app_kit::{
-    NSAccessibility, NSAccessibilityHeadingRole, NSAccessibilityMenuButtonRole, NSApplication,
+    NSAccessibility, NSAccessibilityMenuButtonRole, NSApplication,
     NSBezelStyle, NSButton, NSCellImagePosition, NSColor, NSControlTextDidChangeNotification,
     NSEvent, NSFocusRingType, NSFont, NSImage, NSImageScaling, NSImageSymbolConfiguration,
     NSImageView, NSLineBreakMode, NSMenuItem, NSModalResponseOK,
-    NSPopUpArrowPosition, NSPopUpButton, NSPopUpButtonCell, NSScrollView, NSTextAlignment,
-    NSTextField, NSTextFieldBezelStyle, NSView, NSWorkspace,
+    NSPopUpArrowPosition, NSPopUpButton, NSPopUpButtonCell, NSScrollView, NSSearchField,
+    NSTextAlignment,
+    NSTextField, NSView, NSWorkspace,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSArray, NSNotification, NSNotificationCenter, NSObjectProtocol, NSPoint,
+    MainThreadMarker, NSArray, NSData, NSNotification, NSNotificationCenter, NSObjectProtocol, NSPoint,
     NSRect, NSSize, NSString,
 };
 
 use crate::app::FinderDemo;
 use crate::art::Anchor;
+use crate::lunicons;
 use crate::data::Line;
 use crate::prefs::{self, SidebarArt};
 use crate::tags::{tag_disc, tag_ns_color, tags};
@@ -38,62 +40,14 @@ const SVG_MAX_BYTES: usize = 256 * 1024;
 const WIDTH: f64 = 320.;
 const HEIGHT: f64 = 670.;
 const SWATCHES: usize = 7;
-const GRID_TOP: f64 = 210.;
-const GRID_H: f64 = 420.;
+const GRID_TOP: f64 = 241.;
+const GRID_H: f64 = 388.;
 const CELL: f64 = 44.;
 const ACROSS: usize = 7;
-const HEADING_H: f64 = 16.;
 const GAP: f64 = 10.;
 
-#[rustfmt::skip]
-const GROUPS: [(&str, &str, &[&str]); 5] = [
-    ("Work & Media", "work_and_media", &[
-        "terminal.fill", "chevron.left.forwardslash.chevron.right", "hammer.fill",
-        "wrench.and.screwdriver.fill", "cpu.fill", "server.rack", "externaldrive.fill",
-        "folder.fill", "tray.full.fill", "archivebox.fill", "doc.text.fill", "book.fill",
-        "bookmark.fill", "star.fill", "heart.fill", "bolt.fill", "sparkles", "film.fill",
-        "play.rectangle.fill", "music.note", "waveform", "photo.fill", "camera.fill",
-        "paintbrush.fill", "gamecontroller.fill", "house.fill", "briefcase.fill",
-        "graduationcap.fill", "globe", "icloud.fill", "lock.fill", "key.fill",
-        "gearshape.fill", "shippingbox.fill", "paperplane.fill",
-    ]),
-    ("People", "people", &[
-        "person.fill", "person.2.fill", "person.crop.circle", "figure.stand", "figure.stand.dress",
-        "figure.pregnant", "figure.arms.open", "figure.2.arms.open",
-        "figure.2.and.child.holdinghands", "figure.and.child.holdinghands", "figure", "figure.2",
-        "figure.child", "face.smiling", "brain", "brain.head.profile.fill", "eye",
-        "eye.half.closed", "eyes", "eyebrow", "nose.fill", "mustache.fill", "mouth.fill",
-        "ear.fill", "hearingdevice.ear.fill", "lungs.fill", "hand.raised.fill",
-        "hand.raised.palm.facing.fill", "hand.raised.fingers.spread.fill", "hand.thumbsup.fill",
-        "hand.thumbsdown.fill", "hand.point.up.left.fill", "hand.tap.fill", "hand.rays.fill",
-        "rectangle.and.hand.point.up.left.fill", "hand.point.left.fill", "hand.point.right.fill",
-        "hand.point.up.fill", "hand.point.up.braille.fill", "hand.point.down.fill",
-        "hand.wave.fill",
-    ]),
-    ("Animals & Nature", "animals_and_nature", &[
-        "hare.fill", "tortoise.fill", "dog.fill", "cat.fill", "lizard.fill", "bird.fill",
-        "ant.fill", "ladybug.fill", "fish.fill", "pawprint.fill", "leaf.fill",
-        "globe.americas.fill", "globe.europe.africa.fill", "globe.asia.australia.fill",
-        "globe.central.south.asia.fill", "sun.max.fill", "sunrise.fill", "sunset.fill",
-        "sun.horizon.fill", "moon.fill", "sparkles", "moon.stars.fill", "cloud.fill",
-        "cloud.drizzle.fill", "cloud.rain.fill", "cloud.snow.fill", "cloud.bolt.fill",
-        "cloud.sun.fill", "cloud.moon.fill", "wind", "snowflake", "tornado", "tropicalstorm",
-        "hurricane", "thermometer.medium", "rainbow", "drop.fill", "water.waves", "flame.fill",
-        "mountain.2.fill", "tree.fill", "camera.macro", "allergens.fill", "fossil.shell.fill",
-        "atom",
-    ]),
-    ("Food & Drinks", "food_and_drink", &[
-        "fork.knife", "spoon.serving", "cup.and.saucer.fill", "cup.and.heat.waves.fill", "mug.fill",
-        "takeoutbag.and.cup.and.straw.fill", "wineglass.fill", "waterbottle.fill",
-        "apple.slice.fill", "carrot.fill", "frying.pan.fill", "popcorn.fill", "birthday.cake.fill",
-    ]),
-    ("Activity", "activity", &[
-        "soccerball", "baseball", "basketball.fill", "american.football.fill",
-        "american.football.professional.fill", "rugbyball.fill", "tennis.racket",
-        "hockey.puck.fill", "cricket.ball.fill", "tennisball.fill", "volleyball",
-        "sportscourt.fill", "athletic.track", "skateboard.fill",
-    ]),
-];
+/// Cells built once and refilled per category or search; the largest category has 170 icons.
+const POOL: usize = 182;
 
 pub(crate) struct Customizer {
     key: SharedString,
@@ -106,7 +60,30 @@ pub(crate) struct Customizer {
     svg: Option<String>,
     held: Vec<String>,
     anchor: Option<Point<Pixels>>,
+    library: Library,
     shown: Option<(NativePopover, Parts)>,
+}
+
+/// What the Lunicons grid shows: a category, or search results across all of them.
+struct Library {
+    style: usize,
+    category: usize,
+    search: String,
+    shown: Vec<(usize, String)>,
+    markup: Vec<String>,
+}
+
+impl Default for Library {
+    fn default() -> Self {
+        let folders = lunicons::categories().iter().position(|it| it.dir == "files-and-folders");
+        Library {
+            style: 0,
+            category: folders.unwrap_or(0),
+            search: String::new(),
+            shown: Vec::new(),
+            markup: Vec::new(),
+        }
+    }
 }
 
 fn art_from(decoration: &Decoration) -> SidebarArt {
@@ -142,13 +119,16 @@ fn fallback_display_name(id: &str) -> SharedString {
 
 struct Parts {
     icon: Retained<NSImageView>,
-    symbols: Vec<(&'static str, Retained<NSButton>)>,
+    cells: Vec<Retained<NSButton>>,
+    grid: Retained<NSView>,
+    scroll: Retained<NSScrollView>,
     swatches: Vec<(Tag, Retained<NSButton>)>,
     more: Retained<NSPopUpButton>,
     more_tags: Vec<Tag>,
-    symbol_field: Retained<NSTextField>,
-    symbol_apply: Retained<NSButton>,
-    symbol_typing: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+    search: Retained<NSTextField>,
+    search_typing: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+    category: Retained<NSPopUpButton>,
+    style: Retained<NSPopUpButton>,
     field: Retained<NSTextField>,
     typing: Retained<ProtocolObject<dyn NSObjectProtocol>>,
 }
@@ -158,7 +138,7 @@ impl Drop for Parts {
         let center = NSNotificationCenter::defaultCenter();
         unsafe {
             center.removeObserver(self.typing.as_ref());
-            center.removeObserver(self.symbol_typing.as_ref());
+            center.removeObserver(self.search_typing.as_ref());
         }
     }
 }
@@ -166,7 +146,10 @@ impl Drop for Parts {
 enum Change {
     Decorate(Option<Decoration>),
     PickSvg,
-    SymbolSubmit,
+    Pick(usize),
+    Category,
+    Style,
+    Search,
     Toggle(Tag),
     Untag,
     More,
@@ -332,6 +315,7 @@ impl FinderDemo {
             svg,
             held,
             anchor,
+            library: Library::default(),
             shown: None,
         });
         if anchor.is_some() {
@@ -402,8 +386,38 @@ impl FinderDemo {
         });
         if let Some(customizer) = &mut self.customizer {
             customizer.shown = Some((popover, parts));
+            customizer.relist();
             customizer.refresh();
         }
+    }
+
+    /// Gives the folder `svg` as its icon, as a picked SVG file does.
+    fn apply_svg(&mut self, svg: String, cx: &mut Context<Self>) {
+        let Some(customizer) = &mut self.customizer else {
+            return;
+        };
+        let key = customizer.key.clone();
+        let disk_res = if customizer.is_local_dir {
+            folder_icon::write_svg(Path::new(key.as_ref()), Some(&svg))
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "virtual sidebar item",
+            ))
+        };
+        let art_is_override = match disk_res {
+            Ok(()) => false,
+            Err(_) if customizer.sidebar_fallback => true,
+            Err(error) => return self.complain(&error.to_string()),
+        };
+        prefs::set_sidebar_icon_art(&key, Some(SidebarArt::Svg(svg.clone())));
+        if customizer.is_local_dir && !art_is_override {
+            crate::custom::set_custom_icon(&key, false);
+        }
+        customizer.art_is_override = art_is_override;
+        customizer.decoration = None;
+        customizer.svg = Some(svg);
+        crate::chrome::sidebar::reload_sidebars(cx);
     }
 
     fn change_folder(&mut self, change: &Change, window: &mut Window, cx: &mut Context<Self>) {
@@ -567,17 +581,28 @@ impl FinderDemo {
                 .detach();
                 return;
             }
-            Change::SymbolSubmit => {
-                let typed = parts.symbol_field.stringValue().to_string();
-                let name = typed.trim();
-                if !name.is_empty() && system_symbol(name).is_some() {
-                    self.change_folder(
-                        &Change::Decorate(Some(Decoration::Symbol(name.to_owned()))),
-                        window,
-                        cx,
-                    );
+            Change::Pick(at) => {
+                if let Some(svg) = customizer.library.markup.get(*at).cloned() {
+                    self.apply_svg(svg, cx);
                 }
-                return;
+            }
+            Change::Category => {
+                customizer.library.category = parts.category.indexOfSelectedItem().max(0) as usize;
+                customizer.library.search.clear();
+                parts.search.setStringValue(&ns(""));
+                customizer.relist();
+            }
+            Change::Style => {
+                customizer.library.style = parts.style.indexOfSelectedItem().max(0) as usize;
+                customizer.relist();
+            }
+            Change::Search => {
+                let typed = parts.search.stringValue().to_string();
+                if typed.trim() == customizer.library.search.trim() {
+                    return;
+                }
+                customizer.library.search = typed;
+                customizer.relist();
             }
             Change::Toggle(tag) => {
                 if !is_local_dir {
@@ -754,6 +779,77 @@ impl FinderDemo {
 }
 
 impl Customizer {
+    /// Fills the grid with the chosen category, or with what the search finds.
+    fn relist(&mut self) {
+        let Some((_, parts)) = &self.shown else {
+            return;
+        };
+        let library = &mut self.library;
+        library.shown = if library.search.trim().is_empty() {
+            lunicons::categories()
+                .get(library.category)
+                .map(|category| {
+                    category.icons.iter().take(POOL).map(|name| (library.category, name.clone()))
+                })
+                .into_iter()
+                .flatten()
+                .collect()
+        } else {
+            lunicons::search(&library.search, POOL)
+        };
+        library.markup = library
+            .shown
+            .iter()
+            .map(|(category, name)| lunicons::svg(library.style, *category, name).unwrap_or_default())
+            .collect();
+        let rows = library.shown.len().div_ceil(ACROSS) as f64;
+        let inside = (rows * CELL + 2. * GAP).max(GRID_H);
+        parts.grid.setFrameSize(NSSize::new(WIDTH, inside));
+        for (at, cell) in parts.cells.iter().enumerate() {
+            let shown = library.shown.get(at).zip(library.markup.get(at));
+            let image = shown.and_then(|(_, markup)| {
+                let image = NSImage::initWithData(
+                    NSImage::alloc(),
+                    &NSData::with_bytes(markup.as_bytes()),
+                )?;
+                image.setSize(NSSize::new(22., 22.));
+                image.setTemplate(true);
+                Some(image)
+            });
+            cell.setHidden(image.is_none());
+            cell.setImage(image.as_deref());
+            let Some(((_, name), _)) = shown else {
+                continue;
+            };
+            let x = 6. + (at % ACROSS) as f64 * CELL;
+            let y = GAP + (at / ACROSS) as f64 * CELL;
+            cell.setFrame(frame(x, y, CELL, CELL, inside));
+            let spoken = name.replace('-', " ");
+            cell.setToolTip(Some(&ns(&spoken)));
+            cell.setAccessibilityLabel(Some(&ns(&spoken)));
+            identify(cell, name);
+        }
+        let clip = parts.scroll.contentView();
+        clip.scrollToPoint(NSPoint::new(0., inside - GRID_H));
+        parts.scroll.reflectScrolledClipView(&clip);
+        self.tint_cells();
+    }
+
+    /// The folder's own icon, if it is one of the shown Lunicons, in the accent colour.
+    fn tint_cells(&self) {
+        let Some((_, parts)) = &self.shown else {
+            return;
+        };
+        for (cell, markup) in parts.cells.iter().zip(&self.library.markup) {
+            let tint = if self.svg.as_deref() == Some(markup.as_str()) {
+                NSColor::controlAccentColor()
+            } else {
+                NSColor::secondaryLabelColor()
+            };
+            cell.setContentTintColor(Some(&tint));
+        }
+    }
+
     fn refresh(&self) {
         let Some((_, parts)) = &self.shown else {
             return;
@@ -806,39 +902,7 @@ impl Customizer {
                 &NSWorkspace::sharedWorkspace().iconForFile(&ns(&self.key)),
             ));
         }
-        let chosen = match &self.decoration {
-            Some(Decoration::Symbol(name)) => Some(name.as_str()),
-            _ => None,
-        };
-        if let Some(name) = chosen {
-            if parts.symbol_field.stringValue().to_string() != name {
-                parts.symbol_field.setStringValue(&ns(name));
-            }
-            parts.symbol_apply.setEnabled(true);
-            parts
-                .symbol_apply
-                .setImage(symbol(name, 16., None).as_deref());
-            parts
-                .symbol_apply
-                .setContentTintColor(Some(&NSColor::controlAccentColor()));
-        } else if self.svg.is_some() || self.decoration.is_none() {
-            parts.symbol_field.setStringValue(&ns(""));
-            parts.symbol_apply.setEnabled(false);
-            parts
-                .symbol_apply
-                .setImage(symbol("checkmark.circle", 16., None).as_deref());
-            parts
-                .symbol_apply
-                .setContentTintColor(Some(&NSColor::tertiaryLabelColor()));
-        }
-        for (name, button) in &parts.symbols {
-            let tint = if chosen == Some(*name) {
-                NSColor::controlAccentColor()
-            } else {
-                NSColor::secondaryLabelColor()
-            };
-            button.setContentTintColor(Some(&tint));
-        }
+        self.tint_cells();
         let held = |tag: &Tag| self.held.contains(&tag.name);
         for (tag, button) in &parts.swatches {
             let on = held(tag);
@@ -948,106 +1012,80 @@ fn build<Handler: Fn(&mut Window, &mut App) + 'static>(
     actions.on_action(&more, change(Change::More));
     view.addSubview(&more);
 
-    let symbol_field = NSTextField::initWithFrame(NSTextField::alloc(mtm), at(10., 178., 264., 24.));
-    symbol_field.setEditable(true);
-    symbol_field.setSelectable(true);
-    symbol_field.setBezeled(true);
-    symbol_field.setBezelStyle(NSTextFieldBezelStyle::RoundedBezel);
-    symbol_field.setFont(Some(&NSFont::systemFontOfSize(12.)));
-    symbol_field.setPlaceholderString(Some(&ns("SF Symbol name (e.g. terminal, bolt.fill)")));
-    identify(&symbol_field, "sfSymbolField");
-    actions.on_action(&symbol_field, change(Change::SymbolSubmit));
-    view.addSubview(&symbol_field);
-
-    let symbol_apply = image_button(mtm, at(280., 176., 28., 28.));
-    symbol_apply.setImage(symbol("checkmark.circle", 16., None).as_deref());
-    symbol_apply.setContentTintColor(Some(&NSColor::tertiaryLabelColor()));
-    symbol_apply.setEnabled(false);
-    symbol_apply.setToolTip(Some(&ns("Apply SF Symbol")));
-    identify(&symbol_apply, "sfSymbolApplyButton");
-    actions.on_action(&symbol_apply, change(Change::SymbolSubmit));
-    view.addSubview(&symbol_apply);
-
-    let weak_symbol_field = Weak::from_retained(&symbol_field);
-    let weak_symbol_apply = Weak::from_retained(&symbol_apply);
-    let symbol_changed = RcBlock::new(move |_: NonNull<NSNotification>| {
-        if let (Some(field), Some(apply)) = (weak_symbol_field.load(), weak_symbol_apply.load()) {
-            let typed = field.stringValue().to_string();
-            let name = typed.trim();
-            let preview = (!name.is_empty()).then(|| symbol(name, 16., None)).flatten();
-            let valid = preview.is_some();
-            apply.setEnabled(valid);
-            apply.setImage(
-                preview
-                    .or_else(|| symbol("checkmark.circle", 16., None))
-                    .as_deref(),
-            );
-            let tint = if valid {
-                NSColor::controlAccentColor()
-            } else {
-                NSColor::tertiaryLabelColor()
-            };
-            apply.setContentTintColor(Some(&tint));
+    let search = NSSearchField::initWithFrame(NSSearchField::alloc(mtm), at(10., 178., 300., 24.));
+    search.setFont(Some(&NSFont::systemFontOfSize(12.)));
+    search.setPlaceholderString(Some(&ns("Search Lunicons")));
+    identify(&search, "lunicons.search");
+    actions.on_action(&search, change(Change::Search));
+    view.addSubview(&search);
+    // A field sends its action only when editing ends; search as each key lands.
+    let weak_search = Weak::from_retained(&search);
+    let searched = RcBlock::new(move |_: NonNull<NSNotification>| {
+        if let Some(field) = weak_search.load() {
+            unsafe { field.sendAction_to(field.action(), field.target().as_deref()) };
         }
     });
-    let symbol_typing = unsafe {
+    let search_typing = unsafe {
         NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
             Some(NSControlTextDidChangeNotification),
-            Some(&symbol_field),
+            Some(&search),
             None,
-            &symbol_changed,
+            &searched,
         )
     };
+    let search: Retained<NSTextField> = Retained::into_super(search);
 
-    let rows = |count: usize| count.div_ceil(ACROSS) as f64 * CELL;
-    let inside = GROUPS.iter().fold(GAP, |top, (_, _, list)| {
-        top + HEADING_H + rows(list.len()) + GAP
-    });
+    let popup = |x, width, titles: &mut dyn Iterator<Item = &str>, chosen: usize, id: &str| {
+        let popup = NSPopUpButton::initWithFrame_pullsDown(
+            NSPopUpButton::alloc(mtm),
+            at(x, 209., width, 25.),
+            false,
+        );
+        for title in titles {
+            popup.addItemWithTitle(&ns(title));
+        }
+        popup.selectItemAtIndex(chosen as isize);
+        identify(&popup, id);
+        view.addSubview(&popup);
+        popup
+    };
+    let category = popup(
+        7.,
+        200.,
+        &mut lunicons::categories().iter().map(|category| category.title.as_str()),
+        customizer.library.category,
+        "lunicons.category",
+    );
+    actions.on_action(&category, change(Change::Category));
+    let style = popup(
+        210.,
+        103.,
+        &mut lunicons::STYLES.iter().map(|(_, title)| *title),
+        customizer.library.style,
+        "lunicons.style",
+    );
+    actions.on_action(&style, change(Change::Style));
+
     let grid = NSView::initWithFrame(
         NSView::alloc(mtm),
-        NSRect::new(NSPoint::ZERO, NSSize::new(WIDTH, inside)),
+        NSRect::new(NSPoint::ZERO, NSSize::new(WIDTH, GRID_H)),
     );
-    grid.setAccessibilityLabel(Some(&ns(&said("Symbol Selection", "Symbol Selection"))));
-    let pick = ns(&said(
-        "select symbol for folder",
-        "select symbol for folder",
-    ));
-    let mut symbols = Vec::new();
-    let mut top = GAP;
-    for (english, group, list) in GROUPS {
-        let title = said(&format!("{english} [Symbol category group name]"), english);
-        let heading = bold_label(mtm, &title, frame(10., top, WIDTH - 20., HEADING_H, inside));
-        heading.setAccessibilityRole(Some(unsafe { NSAccessibilityHeadingRole }));
-        heading.setAccessibilityLabel(Some(&ns(&title)));
-        identify(&heading, &format!("symbolGroupHeader-group-key-{group}"));
-        grid.addSubview(&heading);
-        top += HEADING_H;
-        for (index, name) in list.iter().enumerate() {
-            let x = 6. + (index % ACROSS) as f64 * CELL;
-            let y = top + (index / ACROSS) as f64 * CELL;
-            let cell = image_button(mtm, frame(x, y, CELL, CELL, inside));
-            cell.setImage(symbol(name, 20., None).as_deref());
-            if let Some(text) = symbol_label(name) {
-                cell.setAccessibilityLabel(Some(&ns(&text)));
-            }
-            identify(&cell, name);
-            cell.setToolTip(Some(&pick));
-            let decoration = Decoration::Symbol((*name).to_owned());
-            actions.on_action(&cell, change(Change::Decorate(Some(decoration))));
+    grid.setAccessibilityLabel(Some(&ns("Lunicons")));
+    let cells: Vec<_> = (0..POOL)
+        .map(|at| {
+            let cell = image_button(mtm, NSRect::new(NSPoint::ZERO, NSSize::new(CELL, CELL)));
+            cell.setHidden(true);
+            actions.on_action(&cell, change(Change::Pick(at)));
             grid.addSubview(&cell);
-            symbols.push((*name, cell));
-        }
-        top += rows(list.len()) + GAP;
-    }
+            cell
+        })
+        .collect();
     let scroll =
         NSScrollView::initWithFrame(NSScrollView::alloc(mtm), at(0., GRID_TOP, WIDTH, GRID_H));
     scroll.setHasVerticalScroller(true);
     scroll.setDrawsBackground(false);
     scroll.setDocumentView(Some(&grid));
-    let clip = scroll.contentView();
-    clip.scrollToPoint(NSPoint::new(0., inside - GRID_H));
-    scroll.reflectScrolledClipView(&clip);
-    identify(&scroll, "symbolScrollView");
+    identify(&scroll, "lunicons.grid");
     view.addSubview(&scroll);
 
     let clear_title = said("Clear folder symbol or emoji [button text]", "Clear");
@@ -1097,13 +1135,16 @@ fn build<Handler: Fn(&mut Window, &mut App) + 'static>(
 
     let parts = Parts {
         icon,
-        symbols,
+        cells,
+        grid,
+        scroll,
         swatches,
         more,
         more_tags,
-        symbol_field,
-        symbol_apply,
-        symbol_typing,
+        search,
+        search_typing,
+        category,
+        style,
         field,
         typing,
     };

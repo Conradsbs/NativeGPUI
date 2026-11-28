@@ -73,6 +73,8 @@ TYPES
 
 # Scripts and apps ask it for its selection the way they ask Finder.
 cp founder/assets/cbxfinder.sdef "$app/Contents/Resources/" || exit 1
+# The folder icon picker offers the whole Lunicons library from here.
+cp -R founder/assets/lunicons "$app/Contents/Resources/" || exit 1
 
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

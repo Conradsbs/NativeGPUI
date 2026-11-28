@@ -653,10 +653,10 @@ pub(crate) fn drive_quick_actions_width(is_dir: bool, dataless: bool, key: &str)
 }
 
 /// Row action icons, drawn in the two-tone style of the sidebar icon set.
-const OFFLINE_ICON: &str = include_str!("../../assets/quick-actions/offline.svg");
-const DOWNLOAD_LINK_ICON: &str = include_str!("../../assets/quick-actions/download-link.svg");
-const LINK_ICON: &str = include_str!("../../assets/quick-actions/link.svg");
-const OPEN_WEB_ICON: &str = include_str!("../../assets/quick-actions/open-web.svg");
+const OFFLINE_ICON: &str = include_str!("../../assets/lunicons/two-tone/weather/cloud-download.svg");
+const DOWNLOAD_LINK_ICON: &str = include_str!("../../assets/lunicons/two-tone/interface/download.svg");
+const LINK_ICON: &str = include_str!("../../assets/lunicons/two-tone/interface/link.svg");
+const OPEN_WEB_ICON: &str = include_str!("../../assets/lunicons/two-tone/interface/external-link.svg");
 
 fn qa_slot(pane_id: u64, row_index: usize) -> usize {
     (((pane_id & 0xFFFF_FFFF) << 24) | ((row_index as u64) & 0x00FF_FFFF)) as usize

@@ -30,6 +30,7 @@ mod item_info;
 mod keep;
 mod listing;
 mod locations;
+mod lunicons;
 mod menus;
 mod meta;
 mod navigate;
