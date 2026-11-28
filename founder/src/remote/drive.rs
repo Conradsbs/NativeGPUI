@@ -1,8 +1,9 @@
 //! Google Drive inside the app: the sidebar row, signing in through the browser, and the bits
 //! where Drive differs from an SFTP server (web-only Google Docs, Drive's own trash).
 //!
-//! Nothing runs until the row is clicked: no daemon, no File Provider, no polling. A connected
-//! Drive is an entry in the server list like any SFTP server, read when a window shows it.
+//! A kept sign-in is in the server list from launch, like a disk that is simply there: sidebar
+//! pins and restored tabs open without a connect step. Nothing runs for it in between: no
+//! daemon, no File Provider, no polling; a folder is read when a window shows it.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -12,19 +13,26 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use block2::RcBlock;
 use finder_gdrive::{Client, Drive, SIGNED_OUT, keychain};
 use finder_sftp::Error;
-use gpui::{AppContext as _, Context, Window};
+use gpui::{AnyWindowHandle, App, AppContext as _, Context, Window};
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{NSAlert, NSModalResponse, NSWindow};
 use objc2_foundation::{NSRunLoop, NSString};
 use parking_lot::Mutex;
 
-use super::{Connected, DRIVE_SCHEME, Remote, SERVERS, Then, connected, split};
+use super::{Connected, DRIVE_SCHEME, Remote, SERVERS, Then, connected, shelf, split};
 use crate::app::FinderDemo;
 use crate::data::{Row, intern};
 
 /// The sidebar row's id while no Drive is connected: clicking it connects or signs in.
 pub(crate) const DRIVE_ROW: &str = DRIVE_SCHEME;
+
+/// The signed-in account and its My Drive's id: neither is secret, and with them the Drive is
+/// there at launch without reading the Keychain or asking Google anything.
+const ACCOUNT: &str = "ng.finder.drive.account";
+const ROOT: &str = "ng.finder.drive.root";
+/// Builds before these keys kept only the Keychain item: it is looked for once.
+const LOOKED: &str = "ng.finder.drive.looked";
 
 static CONNECTING: AtomicBool = AtomicBool::new(false);
 static PENDING_TARGET: Mutex<Option<&'static str>> = Mutex::new(None);
@@ -124,18 +132,105 @@ fn open_in_browser(url: &str) -> bool {
         .is_ok_and(|status| status.success())
 }
 
+/// The session for a kept sign-in: made without a request, the token read when first needed.
+fn kept(client: Client, account: &str) -> Drive {
+    let root = crate::prefs::setting_text(ROOT).filter(|_| {
+        crate::prefs::setting_text(ACCOUNT).as_deref() == Some(account)
+    });
+    let named = account.to_owned();
+    Drive::kept(client, account, root, move || keychain::find(&named))
+}
+
+/// Notes who is signed in, for the next launch.
+fn remember(drive: &Drive) {
+    crate::prefs::set_setting_text(ACCOUNT, drive.account());
+    crate::prefs::set_setting_on(LOOKED, true);
+    if let Some(root) = drive.known_root() {
+        crate::prefs::set_setting_text(ROOT, root);
+    }
+}
+
+fn forget_sign_in(account: &str) {
+    let defaults = crate::prefs::defaults();
+    for key in [ACCOUNT, ROOT] {
+        defaults.removeObjectForKey(&NSString::from_str(key));
+    }
+    keychain::forget(account);
+}
+
+/// At launch: a kept sign-in becomes a connected Drive at once, so the sidebar row, pinned
+/// folders and restored tabs just open. One small request then warms the connection and the
+/// token off the main thread; without a network the Drive still shows what it last held.
+pub(crate) fn restore_drive(cx: &mut App) {
+    let client = client();
+    if client.id.is_empty() {
+        return;
+    }
+    let mut account = crate::prefs::setting_text(ACCOUNT).filter(|account| !account.is_empty());
+    if account.is_none() && !crate::prefs::setting_on(LOOKED, false) {
+        account = keychain::accounts().into_iter().next();
+        crate::prefs::set_setting_on(LOOKED, true);
+        if let Some(account) = &account {
+            crate::prefs::set_setting_text(ACCOUNT, account);
+        }
+    }
+    let Some(account) = account else {
+        return;
+    };
+    let drive = kept(client, &account);
+    let root = register(drive.clone());
+    cx.spawn(async move |cx| {
+        let warmed = cx
+            .background_executor()
+            .spawn(async move {
+                shelf::tidy();
+                let warmed = drive.warm();
+                if warmed.is_ok() {
+                    remember(&drive);
+                }
+                warmed
+            })
+            .await;
+        if matches!(&warmed, Err(Error::Connect(text)) if text == SIGNED_OUT) {
+            cx.update(|cx| signed_out(root, cx));
+        }
+    })
+    .detach();
+}
+
+/// Whether a failed call means Google ended the sign-in: said outright by the call that found
+/// out, and by every call after it as a closed session.
+pub(super) fn ended(error: &Error, drive: Option<&Drive>) -> bool {
+    match error {
+        Error::Connect(text) => drive.is_some() && text == SIGNED_OUT,
+        Error::Disconnected => drive.is_some_and(Drive::is_signed_out),
+        _ => false,
+    }
+}
+
+/// Google no longer honours the kept sign-in: the Drive leaves the list, and the next click on
+/// its sidebar row signs in again.
+fn signed_out(id: &str, cx: &mut App) {
+    if let Some(account) = drive_account(id) {
+        forget_sign_in(&account);
+    }
+    super::eject(id, cx);
+    crate::chrome::sidebar::reload_sidebars(cx);
+}
+
 /// Connects with a kept sign-in; `None` when there is none that still works.
 fn connect_kept(client: Client) -> Result<Option<&'static str>, Error> {
     for account in keychain::accounts() {
-        let Some(refresh) = keychain::find(&account) else {
-            continue;
-        };
-        match Drive::connect(client.clone(), &account, refresh) {
-            Ok(drive) => return Ok(Some(register(drive))),
-            Err(Error::Connect(text)) if text == SIGNED_OUT => {
-                keychain::forget(&account);
+        let drive = kept(client.clone(), &account);
+        match drive.warm() {
+            Err(Error::Connect(text)) if text == SIGNED_OUT => forget_sign_in(&account),
+            // Without a network the Drive still opens, on what it last held.
+            reached => {
+                if reached.is_ok() {
+                    remember(&drive);
+                }
+                return Ok(Some(register(drive)));
             }
-            Err(error) => return Err(error),
         }
     }
     Ok(None)
@@ -144,6 +239,7 @@ fn connect_kept(client: Client) -> Result<Option<&'static str>, Error> {
 fn sign_in(client: Client, cancelled: &dyn Fn() -> bool) -> Result<&'static str, Error> {
     let (drive, refresh) = Drive::sign_in(client, &open_in_browser, cancelled)?;
     keychain::store(drive.account(), &refresh);
+    remember(&drive);
     Ok(register(drive))
 }
 
@@ -302,14 +398,41 @@ impl FinderDemo {
         let Some(drive) = drive_of(id) else {
             return;
         };
+        let prefix = split(id).0.to_owned();
         self.eject_remote(id, cx);
-        let account = drive.account().to_owned();
-        let refresh = drive.refresh_token().to_owned();
-        let client = drive.client().clone();
-        keychain::forget(&account);
         cx.background_executor()
-            .spawn(async move { finder_gdrive::revoke(&client, &refresh) })
+            .spawn(async move {
+                // Read before it is forgotten: Google is told which grant to end.
+                let refresh = drive.refresh_token();
+                forget_sign_in(drive.account());
+                shelf::forget_account(&prefix);
+                if let Some(refresh) = refresh {
+                    finder_gdrive::revoke(drive.client(), &refresh);
+                }
+            })
             .detach();
+    }
+
+    /// A folder read found the sign-in ended at Google (in testing, Google ends it after a
+    /// week). The Drive leaves the list; when the read was the user opening a folder, signing
+    /// in starts right away and lands back in that folder.
+    pub(crate) fn drive_signed_out(
+        &mut self,
+        id: &'static str,
+        asked: Option<AnyWindowHandle>,
+        cx: &mut Context<Self>,
+    ) {
+        signed_out(id, cx);
+        let Some(window) = asked else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            cx.update_window(window, |_, window, cx| {
+                this.update(cx, |this, cx| this.open_google_drive_at(Some(id), window, cx))
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Opening from a Drive: Google Docs, Sheets and Slides open on the web, files come down.

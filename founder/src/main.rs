@@ -158,6 +158,7 @@ fn main() {
             cx.update(|cx| cx.refresh_windows());
         })
         .detach();
+        remote::restore_drive(cx);
         let restored = keep::reopen(cx);
         file_viewer::follow(restored, cx);
         latency::watch_stalls();

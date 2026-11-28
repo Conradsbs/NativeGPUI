@@ -20,7 +20,7 @@ use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::FileExt as _;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -55,6 +55,8 @@ const DIRS: usize = 512;
 /// A name missing from a listing this young is missing: no request to double-check.
 const TRUST: Duration = Duration::from_secs(60);
 const TICK: Duration = Duration::from_millis(50);
+/// Drive's own name for the signed-in account's My Drive, good wherever a file id goes.
+const ROOT: &str = "root";
 
 // The SFTP status codes the app already understands.
 const NO_SUCH_FILE: u32 = 2;
@@ -205,6 +207,13 @@ impl Tree {
         }
     }
 
+    /// Drops what is known of the folder's contents, keeping the listings beneath it.
+    fn unlist(&mut self, dir: &str) -> bool {
+        let known = self.dirs.remove(dir).is_some();
+        self.order.retain(|held| held != dir);
+        known
+    }
+
     /// Drops the item and every listing beneath it.
     fn forget(&mut self, path: &str) {
         let (dir, name) = parent_of(path);
@@ -345,16 +354,28 @@ fn item_of(file: &Value, drive: Option<&str>) -> Option<(String, Item)> {
     ))
 }
 
+/// Where a kept sign-in's refresh token is read from when a request first needs it.
+type Kept = Box<dyn Fn() -> Option<String> + Send + Sync>;
+
 struct Inner {
     http: Http,
     client: Client,
     api: String,
-    refresh: String,
+    refresh: Mutex<Option<String>>,
+    kept: Option<Kept>,
     token: Mutex<Option<Token>>,
+    /// The last renewal the network dropped; only touched with `token` held. Calls that were
+    /// already waiting on that renewal fail with it instead of each trying again in turn: with
+    /// the network away, a queue of look-ahead requests would otherwise hold up the folder the
+    /// user opens the moment it is back.
+    dropped: Mutex<Option<(Instant, io::ErrorKind, String)>>,
     address: Address,
-    root: String,
+    /// My Drive's real id, once a request has asked for it; `ROOT` stands in until then.
+    root: OnceLock<String>,
     tree: Mutex<Tree>,
     closed: AtomicBool,
+    /// Closed because Google ended the sign-in, not because the app let go of the session.
+    signed_out: AtomicBool,
 }
 
 /// One signed-in Google account. Cloning is cheap; every clone shares the session and cache.
@@ -377,13 +398,51 @@ impl Drive {
         refresh: String,
         granted: Option<Granted>,
     ) -> Result<Drive, Error> {
-        let mut drive = Drive {
+        let drive = Drive::new(client, api, account, Some(refresh), None, None);
+        *drive.inner.token.lock() = granted.map(|granted| granted.token);
+        drive.root_id()?;
+        Ok(drive)
+    }
+
+    /// A kept sign-in, ready at once: no request leaves and no secret is read until the Drive
+    /// is used, so the app can have it at launch for free. `root` is My Drive's id when it is
+    /// remembered from last time; `token` reads the refresh token from where it is kept.
+    pub fn kept(
+        client: Client,
+        account: &str,
+        root: Option<String>,
+        token: impl Fn() -> Option<String> + Send + Sync + 'static,
+    ) -> Drive {
+        Drive::kept_at(client, "https://www.googleapis.com", account, root, token)
+    }
+
+    pub fn kept_at(
+        client: Client,
+        api: &str,
+        account: &str,
+        root: Option<String>,
+        token: impl Fn() -> Option<String> + Send + Sync + 'static,
+    ) -> Drive {
+        Drive::new(client, api, account, None, Some(Box::new(token)), root)
+    }
+
+    fn new(
+        client: Client,
+        api: &str,
+        account: &str,
+        refresh: Option<String>,
+        kept: Option<Kept>,
+        root: Option<String>,
+    ) -> Drive {
+        Drive {
             inner: Arc::new(Inner {
                 http: Http::new(),
                 client,
                 api: api.trim_end_matches('/').to_owned(),
-                refresh,
-                token: Mutex::new(granted.map(|granted| granted.token)),
+                refresh: Mutex::new(refresh),
+                kept,
+                token: Mutex::default(),
+                dropped: Mutex::default(),
                 address: Address {
                     user: None,
                     host: account.to_owned(),
@@ -391,15 +450,55 @@ impl Drive {
                     path: String::new(),
                     identity: None,
                 },
-                root: String::new(),
+                root: root.filter(|root| !root.is_empty()).map(OnceLock::from).unwrap_or_default(),
                 tree: Mutex::default(),
                 closed: AtomicBool::new(false),
+                signed_out: AtomicBool::new(false),
             }),
-        };
-        let root = drive.json("GET", &drive.files("/root?fields=id&supportsAllDrives=true"), None)?;
-        let root = root["id"].as_str().unwrap_or("root").to_owned();
-        Arc::get_mut(&mut drive.inner).expect("not shared yet").root = root;
-        Ok(drive)
+        }
+    }
+
+    /// Whether Google has ended this sign-in (revoked, expired, password changed): every call
+    /// fails from then on, and only signing in again helps.
+    pub fn is_signed_out(&self) -> bool {
+        self.inner.signed_out.load(Ordering::Relaxed)
+    }
+
+    /// One small request that readies the connection and the access token, and says early
+    /// when the sign-in has ended. Learns My Drive's id on the way.
+    pub fn warm(&self) -> Result<(), Error> {
+        let found = self.json("GET", &self.files("/root?fields=id&supportsAllDrives=true"), None)?;
+        if let Some(id) = found["id"].as_str() {
+            self.inner.root.get_or_init(|| id.to_owned());
+        }
+        Ok(())
+    }
+
+    /// My Drive's id, asked for once. Also the cheapest request there is, so asking it warms
+    /// the connection and the access token before the first folder is opened.
+    pub fn root_id(&self) -> Result<String, Error> {
+        if let Some(root) = self.inner.root.get() {
+            return Ok(root.clone());
+        }
+        let found = self.json("GET", &self.files("/root?fields=id&supportsAllDrives=true"), None)?;
+        let id = found["id"]
+            .as_str()
+            .ok_or_else(|| Error::Protocol("Google Drive named no My Drive".into()))?;
+        Ok(self.inner.root.get_or_init(|| id.to_owned()).clone())
+    }
+
+    /// My Drive's id if it is known, else the name Drive itself accepts in its place.
+    fn root(&self) -> &str {
+        self.inner.root.get().map_or(ROOT, String::as_str)
+    }
+
+    /// A folder id fit for changing parents, where Drive wants the real id.
+    fn real(&self, folder: &str) -> Result<String, Error> {
+        if folder == ROOT {
+            self.root_id()
+        } else {
+            Ok(folder.to_owned())
+        }
     }
 
     /// Signs in in the browser and connects as whoever signed in; returns the account's address
@@ -423,12 +522,22 @@ impl Drive {
         Ok((drive, refresh))
     }
 
+    /// My Drive's id when a request has already learned it: never a request.
+    pub fn known_root(&self) -> Option<&str> {
+        self.inner.root.get().map(String::as_str)
+    }
+
     pub fn account(&self) -> &str {
         &self.inner.address.host
     }
 
-    pub fn refresh_token(&self) -> &str {
-        &self.inner.refresh
+    /// The refresh token, read from where it is kept if no request has needed it yet.
+    pub fn refresh_token(&self) -> Option<String> {
+        let mut held = self.inner.refresh.lock();
+        if held.is_none() {
+            *held = self.inner.kept.as_ref().and_then(|kept| kept());
+        }
+        held.clone()
     }
 
     pub fn client(&self) -> &Client {
@@ -456,29 +565,58 @@ impl Drive {
         self.url(&format!("/drive/v3/files{rest}"))
     }
 
+    /// The access token, renewed when it has lapsed. Every thread waits on the one renewal, and
+    /// a renewal the network dropped is tried again: an hour into a session that is usually the
+    /// first request after the Mac slept or changed networks.
     fn bearer(&self) -> Result<String, Error> {
+        let asked = Instant::now();
         let mut token = self.inner.token.lock();
-        match &*token {
-            Some(held) if held.until > Instant::now() => Ok(held.access.clone()),
-            _ => match auth::refresh(&self.inner.http, &self.inner.client, &self.inner.refresh) {
+        if let Some(held) = token.as_ref().filter(|held| held.until > Instant::now()) {
+            return Ok(held.access.clone());
+        }
+        let signed_out = |token: parking_lot::MutexGuard<Option<Token>>| {
+            drop(token);
+            self.inner.signed_out.store(true, Ordering::Relaxed);
+            self.disconnect();
+            Err(Error::Connect(SIGNED_OUT.into()))
+        };
+        if let Some((at, kind, text)) = &*self.inner.dropped.lock() {
+            if *at > asked {
+                return Err(Error::Io(io::Error::new(*kind, text.clone())));
+            }
+        }
+        let Some(refresh) = self.refresh_token() else {
+            return signed_out(token);
+        };
+        let mut tries = 0u32;
+        loop {
+            if self.inner.closed.load(Ordering::Relaxed) {
+                return Err(Error::Disconnected);
+            }
+            match auth::refresh(&self.inner.http, &self.inner.client, &refresh) {
                 Ok(fresh) => {
                     let access = fresh.access.clone();
                     *token = Some(fresh);
-                    Ok(access)
+                    *self.inner.dropped.lock() = None;
+                    return Ok(access);
                 }
-                Err(Error::Connect(text)) if text == SIGNED_OUT => {
-                    *token = None;
-                    drop(token);
-                    self.disconnect();
-                    Err(Error::Connect(SIGNED_OUT.into()))
+                Err(Error::Connect(text)) if text == SIGNED_OUT => return signed_out(token),
+                Err(Error::Io(error)) if tries < 2 && passing(&error) => {
+                    backoff(&error, tries);
+                    tries += 1;
                 }
-                Err(error) => Err(error),
-            },
+                Err(error) => {
+                    if let Error::Io(error) = &error {
+                        *self.inner.dropped.lock() = Some((Instant::now(), error.kind(), error.to_string()));
+                    }
+                    return Err(error);
+                }
+            }
         }
     }
 
     /// One authorized request: a lapsed token is renewed once, rate limits and server errors
-    /// back off and retry, transient network drops retry twice (offline fails fast).
+    /// back off and retry, and a request the network dropped is sent twice more.
     fn call(
         &self,
         method: &str,
@@ -515,19 +653,13 @@ impl Drive {
                 body,
                 timeout,
             });
-            let backoff = |tries: u32| thread::sleep(Duration::from_millis(300 << tries));
+            let wait = |tries: u32| thread::sleep(Duration::from_millis(300 << tries));
             match sent {
-                Err(error)
-                    if tries < 2
-                        && matches!(
-                            error.kind(),
-                            io::ErrorKind::TimedOut | io::ErrorKind::ConnectionReset
-                        ) =>
-                {
+                Err(error) if tries < 2 && passing(&error) => {
                     if self.inner.closed.load(Ordering::Relaxed) {
                         return Err(Error::Disconnected);
                     }
-                    backoff(tries);
+                    backoff(&error, tries);
                     tries += 1;
                 }
                 Err(error) => return Err(Error::Io(error)),
@@ -543,7 +675,7 @@ impl Drive {
                     if self.inner.closed.load(Ordering::Relaxed) {
                         return Err(Error::Disconnected);
                     }
-                    backoff(tries);
+                    wait(tries);
                     tries += 1;
                 }
                 Ok(response) => return Ok(response),
@@ -625,7 +757,7 @@ impl Drive {
         let files = match item.what {
             What::Root => {
                 let mut mine = Item::place(What::Folder);
-                mine.id = self.inner.root.clone();
+                mine.id = self.root().to_owned();
                 let mut top = vec![
                     (MY_DRIVE.to_owned(), mine),
                     (SHARED_WITH_ME.to_owned(), Item::place(What::SharedWithMe)),
@@ -655,7 +787,7 @@ impl Drive {
             "/" => Some(Item::place(What::Root)),
             HOME => {
                 let mut mine = Item::place(What::Folder);
-                mine.id = self.inner.root.clone();
+                mine.id = self.root().to_owned();
                 Some(mine)
             }
             "/Shared with me" => Some(Item::place(What::SharedWithMe)),
@@ -680,7 +812,16 @@ impl Drive {
     pub fn list(&self, dir: &str) -> Result<Vec<Entry>, Error> {
         let dir = norm(dir);
         let item = self.resolve(&dir)?;
-        let children = named(self.children(&item)?);
+        let children = match self.children(&item) {
+            // The id came from an older listing of the folder above, and the folder has since
+            // been replaced by another of its name: ask again where it is now.
+            Err(error) if is_not_found(&error) && self.inner.tree.lock().unlist(parent_of(&dir).0) => {
+                let item = self.resolve(&dir)?;
+                self.children(&item)?
+            }
+            children => children?,
+        };
+        let children = named(children);
         let entries = children
             .iter()
             .map(|(name, item)| Entry {
@@ -717,7 +858,7 @@ impl Drive {
     pub fn mkdir(&self, path: &str) -> Result<(), Error> {
         let path = norm(path);
         let (dir, name) = parent_of(&path);
-        let parent = self.resolve(dir)?.folder()?.to_owned();
+        let parent = self.real(self.resolve(dir)?.folder()?)?;
         match self.resolve(&path) {
             Ok(_) => return Err(status(FAILURE, "An item with that name already exists.")),
             Err(error) if !is_not_found(&error) => return Err(error),
@@ -744,7 +885,7 @@ impl Drive {
     fn movable(&self, path: &str) -> Result<Item, Error> {
         let item = self.resolve(path)?;
         let own = item.own_id();
-        if own.is_empty() || own == self.inner.root || item.drive.as_deref() == Some(own) {
+        if own.is_empty() || own == ROOT || own == self.root() || item.drive.as_deref() == Some(own) {
             return Err(status(PERMISSION_DENIED, "This item can’t be changed."));
         }
         Ok(item)
@@ -801,10 +942,10 @@ impl Drive {
             escape(FIELDS)
         ));
         if old_dir != new_dir {
-            let into = self.resolve(new_dir)?.folder()?.to_owned();
+            let into = self.real(self.resolve(new_dir)?.folder()?)?;
             url.push_str(&format!("&addParents={}", escape(&into)));
             if let Ok(old) = self.resolve(old_dir)?.folder() {
-                url.push_str(&format!("&removeParents={}", escape(old)));
+                url.push_str(&format!("&removeParents={}", escape(&self.real(old)?)));
             }
         }
         let moved = self.json("PATCH", &url, Some(&json!({"name": title(name, &item.what)})))?;
@@ -852,7 +993,7 @@ impl Drive {
             }
             let to = norm(to);
             let (dir, name) = parent_of(&to);
-            let parent = self.resolve(dir)?.folder()?.to_owned();
+            let parent = self.real(self.resolve(dir)?.folder()?)?;
             let copied = self.json(
                 "POST",
                 &self.files(&format!(
@@ -881,6 +1022,7 @@ impl Drive {
             What::Root => Some("https://drive.google.com/drive/my-drive".into()),
             What::SharedWithMe => Some("https://drive.google.com/drive/shared-with-me".into()),
             What::SharedDrives => Some("https://drive.google.com/drive/shared-drives".into()),
+            What::Folder if item.id == ROOT => Some("https://drive.google.com/drive/my-drive".into()),
             What::Folder => Some(format!("https://drive.google.com/drive/folders/{}", item.id)),
             What::File | What::Native(_) => {
                 Some(format!("https://drive.google.com/open?id={}", item.id))
@@ -893,7 +1035,7 @@ impl Drive {
     pub fn known(&self, path: &str) -> Option<(String, bool)> {
         let path = norm(path);
         if path == HOME {
-            return Some((self.inner.root.clone(), true));
+            return Some((self.inner.root.get()?.clone(), true));
         }
         let (dir, name) = parent_of(&path);
         let (item, _) = self.inner.tree.lock().child(dir, name)?;
@@ -1120,7 +1262,7 @@ impl Drive {
             .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
             .map_or(0, |since| since.as_secs() as i64);
         let (dir, name) = parent_of(&remote);
-        let parent = self.resolve(dir)?.folder()?.to_owned();
+        let parent = self.real(self.resolve(dir)?.folder()?)?;
         let existing = match self.resolve(&remote) {
             Ok(item) if item.what == What::File => Some(item),
             Ok(_) => return Err(status(FAILURE, "An item with that name already exists.")),
@@ -1225,13 +1367,7 @@ impl Drive {
             );
             let response = match attempt {
                 Ok(response) => response,
-                Err(Error::Io(ref error))
-                    if recoveries < 3
-                        && matches!(
-                            error.kind(),
-                            io::ErrorKind::TimedOut | io::ErrorKind::ConnectionReset
-                        ) =>
-                {
+                Err(Error::Io(ref error)) if recoveries < 3 && passing(error) => {
                     // Query how many bytes Google Drive actually committed and resume from there.
                     recoveries += 1;
                     let probe = format!("bytes */{size}");
@@ -1276,6 +1412,21 @@ impl Drive {
             }
         }
     }
+}
+
+/// A failure of the network under the request, not of the request: worth sending again.
+fn passing(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::ConnectionReset | io::ErrorKind::NotConnected
+    )
+}
+
+/// Waits before the retry. Offline gets a little longer: the Mac that just woke says so for a
+/// second or two before its network is back.
+fn backoff(error: &io::Error, tries: u32) {
+    let first = if error.kind() == io::ErrorKind::NotConnected { 700 } else { 300 };
+    thread::sleep(Duration::from_millis(first << tries));
 }
 
 fn retryable(response: &Response) -> bool {

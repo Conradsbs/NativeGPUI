@@ -31,6 +31,14 @@ struct State {
     /// The next API request answers 401 / 503 once.
     expire_once: bool,
     busy_once: bool,
+    /// The next token request answers 503, or has its connection cut without an answer.
+    token_busy_once: bool,
+    token_cut_once: bool,
+    /// The next API request has its connection cut without an answer.
+    cut_once: bool,
+    /// Every token request is cut, as with the network away.
+    token_down: bool,
+    token_asked: u32,
     requests: Vec<String>,
     port: u16,
 }
@@ -131,6 +139,9 @@ fn connection(stream: TcpStream, state: Shared) {
             body,
         };
         let (status, extra, body) = handle(&state, &req);
+        if status == CUT {
+            return;
+        }
         let reason = match status {
             200 => "OK",
             204 => "No Content",
@@ -148,6 +159,9 @@ fn connection(stream: TcpStream, state: Shared) {
     }
 }
 
+/// Not a status: the connection closes with nothing sent, as when a network drops.
+const CUT: u16 = 0;
+
 fn ok(value: Value) -> (u16, Vec<(String, String)>, Vec<u8>) {
     (200, vec![("Content-Type".into(), "application/json".into())], value.to_string().into_bytes())
 }
@@ -160,6 +174,16 @@ fn handle(state: &Shared, req: &Req) -> (u16, Vec<(String, String)>, Vec<u8>) {
     let mut s = state.lock();
     s.requests.push(format!("{} {}", req.method, req.path));
     if req.path == "/token" {
+        s.token_asked += 1;
+        if s.token_down {
+            return (CUT, vec![], vec![]);
+        }
+        if std::mem::take(&mut s.token_cut_once) {
+            return (CUT, vec![], vec![]);
+        }
+        if std::mem::take(&mut s.token_busy_once) {
+            return fail(503, "busy");
+        }
         s.tokens_issued += 1;
         return ok(json!({"access_token": format!("t{}", s.tokens_issued), "expires_in": 3600}));
     }
@@ -171,6 +195,9 @@ fn handle(state: &Shared, req: &Req) -> (u16, Vec<(String, String)>, Vec<u8>) {
     if s.busy_once {
         s.busy_once = false;
         return fail(503, "busy");
+    }
+    if std::mem::take(&mut s.cut_once) {
+        return (CUT, vec![], vec![]);
     }
     let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
     let parts: Vec<&str> = req.path.trim_start_matches('/').split('/').collect();
@@ -185,6 +212,11 @@ fn handle(state: &Shared, req: &Req) -> (u16, Vec<(String, String)>, Vec<u8>) {
         ("GET", ["drive", "v3", "files"]) => {
             let q = &req.query["q"];
             let parent = q.split('\'').nth(1).unwrap_or_default().to_owned();
+            // Drive's alias for My Drive, and its answer for a folder that is no more.
+            let parent = if parent == "root" { "ROOT".to_owned() } else { parent };
+            if !parent.is_empty() && parent != "ROOT" && !s.files.contains_key(&parent) {
+                return fail(404, "File not found.");
+            }
             let mut ids: Vec<String> = (s.files.iter())
                 .filter(|(_, node)| node.parent == parent && !node.trashed)
                 .map(|(id, _)| id.clone())
@@ -583,4 +615,132 @@ fn the_keychain_dump_names_only_our_accounts() {
     let dump = "keychain: \"/k\"\nclass: \"genp\"\nattributes:\n    \"acct\"<blob>=\"me@example.com\"\n    \"svce\"<blob>=\"cbx finder Google Drive\"\n\
                 keychain: \"/k\"\nclass: \"genp\"\nattributes:\n    \"acct\"<blob>=\"other\"\n    \"svce\"<blob>=\"Something else\"\n";
     assert_eq!(keychain::parse_accounts(dump), ["me@example.com"]);
+}
+
+fn kept(base: &str, root: Option<&str>) -> Drive {
+    let mut client = Client::new("client", "secret");
+    client.token_base = base.to_owned();
+    Drive::kept_at(client, base, "me@example.com", root.map(str::to_owned), || Some("refresh".into()))
+}
+
+#[test]
+fn a_kept_sign_in_is_ready_without_a_request_and_browses_before_it_knows_my_drives_id() {
+    let (state, base) = serve();
+    {
+        let mut s = state.lock();
+        let photos = s.add("Photos", "ROOT", FOLDER, b"");
+        s.add("a.png", &photos, "image/png", b"PNGDATA");
+    }
+    let drive = kept(&base, None);
+    assert_eq!(drive.account(), "me@example.com");
+    assert!(state.lock().requests.is_empty(), "making the session asks nothing");
+    assert_eq!(drive.known("/My Drive"), None);
+    assert_eq!(names(&drive, "/My Drive"), ["Photos"]);
+    assert_eq!(names(&drive, "/My Drive/Photos"), ["a.png"]);
+    let asked = state.lock().requests.clone();
+    assert!(!asked.iter().any(|request| request.ends_with("/files/root")), "{asked:?}");
+    // Changing what is in My Drive needs its real id, asked for once.
+    drive.mkdir("/My Drive/New").unwrap();
+    drive.rename("/My Drive/Photos/a.png", "/My Drive/a.png").unwrap();
+    drive.rename("/My Drive/a.png", "/My Drive/New/a.png").unwrap();
+    assert_eq!(names(&drive, "/My Drive/New"), ["a.png"]);
+    assert_eq!(drive.known("/My Drive"), Some(("ROOT".into(), true)));
+    let roots = |state: &Shared| {
+        let asked = state.lock().requests.clone();
+        asked.iter().filter(|request| request.ends_with("/files/root")).count()
+    };
+    assert_eq!(roots(&state), 1);
+    assert!(drive.remove("/My Drive").is_err(), "My Drive itself can't be removed");
+
+    // With the id remembered from last time, nothing asks for it again.
+    let (state, base) = serve();
+    let drive = kept(&base, Some("ROOT"));
+    assert_eq!(drive.known("/My Drive"), Some(("ROOT".into(), true)));
+    drive.mkdir("/My Drive/New").unwrap();
+    assert_eq!(roots(&state), 0);
+}
+
+#[test]
+fn a_token_renewal_the_network_dropped_is_tried_again() {
+    let (state, base) = serve();
+    state.lock().add("x.txt", "ROOT", "text/plain", b"x");
+    let drive = kept(&base, None);
+    state.lock().token_cut_once = true;
+    assert_eq!(names(&drive, "/My Drive"), ["x.txt"]);
+    // An hour on the token lapses, and this time Google's side stumbles.
+    *drive.inner.token.lock() = None;
+    state.lock().token_busy_once = true;
+    assert_eq!(names(&drive, "/My Drive"), ["x.txt"]);
+    // A request cut mid-way is sent again too.
+    state.lock().cut_once = true;
+    assert_eq!(names(&drive, "/My Drive"), ["x.txt"]);
+    assert!(!drive.inner.closed.load(Ordering::Relaxed));
+}
+
+#[test]
+fn a_kept_sign_in_whose_token_is_gone_says_signed_out() {
+    let (_, base) = serve();
+    let mut client = Client::new("client", "secret");
+    client.token_base = base.clone();
+    let drive = Drive::kept_at(client, &base, "me@example.com", None, || None);
+    let Err(Error::Connect(text)) = drive.list("/My Drive") else {
+        panic!("listing worked without a token");
+    };
+    assert_eq!(text, SIGNED_OUT);
+    // From then on the session is closed, and says why.
+    assert!(matches!(drive.list("/My Drive"), Err(Error::Disconnected)));
+    assert!(drive.is_signed_out());
+    let live = kept(&base, None);
+    live.warm().unwrap();
+    assert_eq!(live.known_root(), Some("ROOT"));
+    live.disconnect();
+    assert!(!live.is_signed_out(), "letting go of a session is not a sign-out");
+}
+
+#[test]
+fn a_folder_replaced_by_its_namesake_is_found_again() {
+    let (state, base) = serve();
+    let old = {
+        let mut s = state.lock();
+        let old = s.add("Work", "ROOT", FOLDER, b"");
+        s.add("old.txt", &old, "text/plain", b"old");
+        old
+    };
+    let drive = connect(&base);
+    assert_eq!(names(&drive, "/My Drive/Work"), ["old.txt"]);
+    {
+        // Elsewhere, the folder is deleted and another of its name made.
+        let mut s = state.lock();
+        s.files.remove(&old);
+        let new = s.add("Work", "ROOT", FOLDER, b"");
+        s.add("new.txt", &new, "text/plain", b"new");
+    }
+    assert_eq!(names(&drive, "/My Drive/Work"), ["new.txt"]);
+    // A folder that is simply gone still says so.
+    let gone = (state.lock().files.iter())
+        .find(|(_, node)| node.name == "Work")
+        .map(|(id, _)| id.clone())
+        .unwrap();
+    state.lock().files.remove(&gone);
+    assert!(drive.list("/My Drive/Work").unwrap_err().is_not_found());
+}
+
+#[test]
+fn a_queue_of_calls_does_not_each_wait_out_a_network_that_is_away() {
+    let (state, base) = serve();
+    state.lock().add("x.txt", "ROOT", "text/plain", b"x");
+    let drive = kept(&base, None);
+    state.lock().token_down = true;
+    let began = Instant::now();
+    thread::scope(|scope| {
+        for _ in 0..12 {
+            scope.spawn(|| assert!(matches!(drive.list("/My Drive"), Err(Error::Io(_)))));
+        }
+    });
+    // One caller tried three times; the rest took its word for it.
+    assert_eq!(state.lock().token_asked, 3);
+    assert!(began.elapsed() < Duration::from_secs(3), "{:?}", began.elapsed());
+    // The network is back: the very next call just works.
+    state.lock().token_down = false;
+    assert_eq!(names(&drive, "/My Drive"), ["x.txt"]);
 }

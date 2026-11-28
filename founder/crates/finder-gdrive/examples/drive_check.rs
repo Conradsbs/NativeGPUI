@@ -5,6 +5,9 @@
 //! `drive_check e2e <scratch-dir>`: works in a throwaway "cbx finder check" folder in My Drive,
 //! then deletes it; also loops listings/reads to see whether memory stays flat.
 //!
+//! `drive_check browse [dir]`: read-only. Times what the app does at launch and on a first click
+//! with a kept sign-in (session without a request, warm-up, listings), and walks two levels down.
+//!
 //! Needs CBX_GDRIVE_CLIENT_ID / CBX_GDRIVE_CLIENT_SECRET in the environment.
 
 use std::fs;
@@ -54,7 +57,8 @@ fn main() {
                 println!("{:<50} {:?}", entry.name, thumb.map(|t| t.map(|b| (b.len(), kind(&b)))));
             }
         }
-        _ => eprintln!("usage: drive_check signin <url-file> | e2e <scratch-dir>"),
+        Some("browse") => browse(args.get(2).map_or("/My Drive", String::as_str)),
+        _ => eprintln!("usage: drive_check signin <url-file> | e2e <scratch-dir> | browse [dir]"),
     }
 }
 
@@ -67,9 +71,11 @@ fn step<T>(name: &str, run: impl FnOnce() -> T) -> T {
 
 fn e2e(scratch: &Path) {
     let account = keychain::accounts().into_iter().next().expect("no kept sign-in");
-    let refresh = keychain::find(&account).expect("token");
-    let drive = step("connect (token refresh + root id)", || {
-        Drive::connect(client(), &account, refresh).expect("connect")
+    // As the app has it at launch: no request yet, My Drive's id not known, so the first
+    // change in My Drive has to learn it on the way.
+    let named = account.clone();
+    let drive = step("session for the kept sign-in (no request)", || {
+        Drive::kept(client(), &account, None, move || keychain::find(&named))
     });
     println!("account: {account}");
     let top = step("list /", || drive.list("/").unwrap());
@@ -146,4 +152,37 @@ fn e2e(scratch: &Path) {
     assert!(drive.stat(dir).is_err());
     let _ = fs::remove_dir_all(scratch);
     println!("E2E PASSED");
+}
+
+fn browse(dir: &str) {
+    let account = keychain::accounts().into_iter().next().expect("no kept sign-in");
+    let named = account.clone();
+    let drive = step("session for the kept sign-in (no request)", || {
+        Drive::kept(client(), &account, None, move || keychain::find(&named))
+    });
+    step("warm-up (keychain + token + My Drive id)", || drive.warm().expect("warm"));
+    let top = step(&format!("list {dir}"), || drive.list(dir).expect("list"));
+    println!("  {} items", top.len());
+    step("list it again", || drive.list(dir).expect("list"));
+    let folders: Vec<_> = top
+        .iter()
+        .filter(|entry| entry.attrs.kind() == finder_sftp::Kind::Dir)
+        .take(6)
+        .collect();
+    for folder in folders {
+        let path = format!("{dir}/{}", folder.name);
+        let at = Instant::now();
+        match drive.list(&path) {
+            Ok(inside) => println!("  ok  subfolder with {:>4} items {:>26} ms", inside.len(), at.elapsed().as_millis()),
+            Err(error) => println!("  FAILED subfolder: {error}"),
+        }
+    }
+    // A cold session opening a folder two levels down, as a sidebar pin or a restored tab does.
+    let named = account.clone();
+    let cold = Drive::kept(client(), &account, None, move || keychain::find(&named));
+    if let Some(deep) = top.iter().find(|entry| entry.attrs.kind() == finder_sftp::Kind::Dir) {
+        let path = format!("{dir}/{}", deep.name);
+        step("cold session: open a pinned subfolder", || cold.list(&path).expect("list"));
+    }
+    println!("BROWSE OK");
 }

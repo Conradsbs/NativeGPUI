@@ -5,14 +5,16 @@ mod jobs;
 mod listings;
 mod preview;
 mod promise;
+mod shelf;
 
 pub(crate) use self::ahead::leave;
 pub(crate) use self::backend::Remote;
 pub(crate) use self::drive::{
     DRIVE_ROW, drive_account, drive_item, drive_root, is_drive, is_drive_connecting,
+    restore_drive,
 };
 pub(crate) use self::jobs::{Ended, Jobs, cached};
-pub(crate) use self::listings::{forget_listing, forget_listings};
+pub(crate) use self::listings::forget_listing;
 pub(crate) use self::preview::{cached_copy, whole_copy};
 pub(crate) use self::promise::{cache, file_provider, prefetch};
 
@@ -310,7 +312,11 @@ fn rows(server: &Remote, dir: &'static str) -> Result<Vec<Arc<Row>>, Error> {
 fn read(server: &Remote, dir: &'static str) -> Result<Vec<Arc<Row>>, Error> {
     let path = split(dir).1;
     let drive = server.drive().is_some();
-    Ok((server.list(path)?.into_iter())
+    let entries = server.list(path)?;
+    if drive {
+        shelf::keep(dir, &entries);
+    }
+    Ok((entries.into_iter())
         .map(|entry| {
             let followed = (entry.attrs.kind() == Kind::Symlink)
                 .then(|| server.stat_follow(&join(path, &entry.name)).ok());
@@ -322,6 +328,39 @@ fn read(server: &Remote, dir: &'static str) -> Result<Vec<Arc<Row>>, Error> {
             }
         })
         .collect())
+}
+
+/// How long a Drive folder's read waits out a network that is away before it gives up, on top
+/// of the request's own retries. A Mac that just woke or changed network is back within
+/// seconds, and an error then would be for nothing. With the user looking at an empty window
+/// the wait is short; a folder already on screen is refreshed quietly, so it can wait longer.
+const WAITED_FOR: &[Duration] = &[Duration::from_millis(1000), Duration::from_millis(2500)];
+const QUIET: &[Duration] = &[
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+    Duration::from_secs(6),
+    Duration::from_secs(12),
+];
+
+/// How long after the user opened a folder its read still counts as theirs.
+const WENT: Duration = Duration::from_secs(10);
+
+/// The network, not Google, failed the request.
+fn away(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::ConnectionReset | io::ErrorKind::NotConnected
+    )
+}
+
+/// What a Drive folder held the last time it was listed, in this launch or an earlier one.
+fn shelved(dir: &'static str) -> Option<Vec<Arc<Row>>> {
+    let (entries, _) = shelf::kept(dir)?;
+    Some(
+        (entries.into_iter())
+            .map(|entry| drive::dressed(row(dir, entry, None)))
+            .collect(),
+    )
 }
 
 /// Folders reached through a symlink, which a search must not descend into: a link can loop.
@@ -494,6 +533,24 @@ impl FinderDemo {
     }
 
     pub(crate) fn read_remote(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        if is_drive(id) && !is_connected(id) {
+            // The Drive was ejected or signed out while this tab was in the background: it
+            // follows the tabs that were showing then, rather than show what it last held.
+            let root = root_of(split(id).0);
+            cx.spawn(async move |this, cx| {
+                this.update(cx, |this, cx| {
+                    for (held, _) in this.folders.held() {
+                        if held.starts_with(root) {
+                            this.folders.forget(held);
+                        }
+                    }
+                    this.folder_gone(root, COMPUTER, cx);
+                })
+                .ok();
+            })
+            .detach();
+            return;
+        }
         if !self.folders.start(id) {
             return;
         }
@@ -504,7 +561,12 @@ impl FinderDemo {
         let cached = listings::cached(id);
         let (show, list) = listings::decide(cached.as_ref().map(|(_, age)| *age), !fresh);
         let early = cached.filter(|_| show).map(|(rows, _)| rows);
-        let bounce = fresh && early.is_none();
+        let empty = fresh && early.is_none();
+        // Opened by the user just now, not re-read behind their back or restored at launch.
+        let went = (self.went.take_if(|(went, _)| *went == id))
+            .is_some_and(|(_, at)| at.elapsed() < WENT);
+        // A Drive folder seen in an earlier launch shows what it held then until it answers.
+        let kept = empty && is_drive(id);
         let order = self.order();
         let plain = self.plain();
         let sorted = move |mut rows: Vec<Arc<Row>>| {
@@ -513,21 +575,44 @@ impl FinderDemo {
             (rows, lines)
         };
         let server = connected(id).map(|connected| connected.server);
+        let drive = server.as_ref().and_then(|server| server.drive().cloned());
         cx.spawn(async move |this, cx| {
             let read = list.then(|| {
                 cx.background_executor().spawn(async move {
                     let server = server.ok_or(Error::Disconnected)?;
-                    // A link that dropped under the request fails it; the pool spawns a fresh session.
-                    let rows = match rows(&server, id) {
-                        Err(Error::Disconnected) => rows(&server, id),
-                        read => read,
+                    let patience = if server.drive().is_none() {
+                        &[][..]
+                    } else if empty && !(kept && shelf::has(id)) {
+                        WAITED_FOR
+                    } else {
+                        QUIET
+                    };
+                    let mut waits = patience.iter();
+                    let rows = loop {
+                        // A link that dropped under the request fails it; the pool spawns a fresh session.
+                        let read = match rows(&server, id) {
+                            Err(Error::Disconnected) => rows(&server, id),
+                            read => read,
+                        };
+                        match (&read, waits.next()) {
+                            (Err(Error::Io(error)), Some(wait)) if away(error) => {
+                                std::thread::sleep(*wait)
+                            }
+                            _ => break read,
+                        }
                     }?;
                     Ok(sorted(rows))
                 })
             });
+            let background = cx.background_executor().clone();
+            let early = match early {
+                Some(rows) => Some(rows.to_vec()),
+                None if kept => background.spawn(async move { shelved(id) }).await,
+                None => None,
+            };
+            let held = early.is_some();
             if let Some(rows) = early {
-                let background = cx.background_executor();
-                let (rows, lines) = background.spawn(async move { sorted(rows.to_vec()) }).await;
+                let (rows, lines) = background.spawn(async move { sorted(rows) }).await;
                 let shown = this.update(cx, |this, cx| {
                     this.deliver(id, Some(rows), lines, !list, order, cx)
                 });
@@ -539,17 +624,30 @@ impl FinderDemo {
                 return;
             };
             let read = read.await;
+            let asked = cx.update(|cx| cx.active_window());
             this.update(cx, |this, cx| match read {
                 Ok((rows, lines)) => this.deliver(id, Some(rows), lines, true, order, cx),
+                Err(error) if drive::ended(&error, drive.as_ref()) => {
+                    // Signing in again brings the folder back; nothing to complain about.
+                    this.deliver(id, None, None, true, order, cx);
+                    this.drive_signed_out(id, asked.filter(|_| went), cx);
+                }
                 Err(error) => {
                     let dropped = matches!(error, Error::Disconnected) && this.eject_remote(id, cx);
+                    // The folder itself is gone or closed to us: what it held before is no use.
+                    let refused = error.is_not_found() || error.is_permission();
+                    if refused {
+                        shelf::forget(id, true);
+                    }
                     let kind = if error.is_permission() {
                         io::ErrorKind::PermissionDenied
                     } else {
                         io::ErrorKind::Other
                     };
                     let error = io::Error::new(kind, error.to_string());
-                    this.troubled(id, Trouble::Refused(error), bounce || dropped, order, cx);
+                    // A network that is away leaves what the folder last held on screen.
+                    let complain = empty && (!held || refused);
+                    this.troubled(id, Trouble::Refused(error), complain || dropped, order, cx);
                 }
             })
             .ok();
@@ -558,33 +656,7 @@ impl FinderDemo {
     }
 
     pub(crate) fn eject_remote(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
-        let prefix = split(id).0;
-        let gone = {
-            let mut servers = SERVERS.write();
-            let at = servers.iter().position(|server| server.prefix == prefix);
-            at.map(|at| servers.remove(at))
-        };
-        let Some(gone) = gone else {
-            return false;
-        };
-        gone.server.disconnect();
-        let root = root_of(prefix);
-        forget_listings(root);
-        cx.defer(move |cx| {
-            crate::settings::each_window(cx, |this, cx| {
-                for (id, _) in this.folders.held() {
-                    if id.starts_with(root) {
-                        this.folders.forget(id);
-                    }
-                }
-                this.folder_gone(root, COMPUTER, cx);
-                if this.folders.has(COMPUTER) {
-                    this.read_location(COMPUTER, cx);
-                }
-            });
-            crate::data::mounts_changed();
-        });
-        true
+        eject(id, cx)
     }
 
     pub(crate) fn remote_row(&self, dir: &'static str, key: &str) -> Option<Arc<Row>> {
@@ -674,6 +746,38 @@ impl FinderDemo {
             }
         }
     }
+}
+
+/// Takes the server out of the list and every window off its folders.
+pub(crate) fn eject(id: &str, cx: &mut gpui::App) -> bool {
+    let prefix = split(id).0;
+    let gone = {
+        let mut servers = SERVERS.write();
+        let at = servers.iter().position(|server| server.prefix == prefix);
+        at.map(|at| servers.remove(at))
+    };
+    let Some(gone) = gone else {
+        return false;
+    };
+    gone.server.disconnect();
+    let root = root_of(prefix);
+    // Only what this launch holds: a Drive's kept listings outlive an eject.
+    listings::drop_listings(root);
+    cx.defer(move |cx| {
+        crate::settings::each_window(cx, |this, cx| {
+            for (id, _) in this.folders.held() {
+                if id.starts_with(root) {
+                    this.folders.forget(id);
+                }
+            }
+            this.folder_gone(root, COMPUTER, cx);
+            if this.folders.has(COMPUTER) {
+                this.read_location(COMPUTER, cx);
+            }
+        });
+        crate::data::mounts_changed();
+    });
+    true
 }
 
 /// The app re-run by ssh as `SSH_ASKPASS`: 0 with the answer on stdout, 1 to refuse.

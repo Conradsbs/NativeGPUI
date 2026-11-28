@@ -177,6 +177,8 @@ pub(crate) struct FinderDemo {
     pub(crate) reveal_next: Option<SharedString>,
     pub(crate) vanished: Option<&'static str>,
     pub(crate) arriving: Option<crate::navigate::Arriving>,
+    /// The folder the user last asked to open, and when: a read for it is one they wait on.
+    pub(crate) went: Option<(&'static str, std::time::Instant)>,
     pub(crate) host: Option<Retained<NSWindow>>,
     pub(crate) focus: FocusHandle,
     pub(crate) frames: u64,
@@ -395,6 +397,7 @@ impl FinderDemo {
             reveal_next: None,
             vanished: None,
             arriving: None,
+            went: None,
             host: None,
             focus: cx.focus_handle(),
             frames: 0,

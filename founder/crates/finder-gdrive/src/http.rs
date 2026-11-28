@@ -106,9 +106,10 @@ unsafe fn answer(
         let kind = match error.code() {
             // NSURLErrorTimedOut
             -1001 => io::ErrorKind::TimedOut,
-            // Transient drops: connection lost, host unreachable, DNS glitch, TLS hiccup.
-            -1005 | -1004 | -1003 | -1200 => io::ErrorKind::ConnectionReset,
-            // Offline / data not allowed: fail fast rather than sleeping through retries.
+            // Transient drops: connection lost, host unreachable, DNS glitch, TLS hiccup, an
+            // answer cut short (a connection kept from before the Mac slept or changed network).
+            -1005 | -1004 | -1003 | -1006 | -1011 | -1017 | -1200 => io::ErrorKind::ConnectionReset,
+            // Offline / data not allowed.
             -1009 | -1020 => io::ErrorKind::NotConnected,
             _ => io::ErrorKind::Other,
         };

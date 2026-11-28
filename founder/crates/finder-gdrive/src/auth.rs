@@ -208,6 +208,11 @@ fn token_call(http: &Http, client: &Client, pairs: &[(&str, &str)]) -> Result<Va
     if response.status == 200 {
         return Ok(reply);
     }
+    if matches!(response.status, 429 | 500..=599) {
+        // Google's side stumbled: the caller sends it again like a dropped connection.
+        let text = format!("Google answered {}.", response.status);
+        return Err(io::Error::new(io::ErrorKind::ConnectionReset, text).into());
+    }
     Err(match reply["error"].as_str() {
         // The user revoked access, changed their password, or the grant expired.
         Some("invalid_grant") => Error::Connect(SIGNED_OUT.into()),

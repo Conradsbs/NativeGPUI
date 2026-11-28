@@ -149,7 +149,8 @@ pub(crate) fn reopen(cx: &mut App) -> bool {
         .into_iter()
         .filter(|kept| !kept.folder.starts_with('/') || Path::new(kept.folder).exists())
     {
-        if crate::remote::is_remote(kept.folder) {
+        // A Google Drive with a kept sign-in is there from launch; other servers need connecting.
+        if crate::remote::is_remote(kept.folder) && !crate::remote::is_connected(kept.folder) {
             kept.folder = crate::locations::COMPUTER;
         }
         match groups.last_mut() {

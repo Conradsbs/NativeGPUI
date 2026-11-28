@@ -13,7 +13,9 @@ pub(super) const FRESH: Duration = Duration::from_secs(20);
 pub(super) const SEARCH_FRESH: Duration = Duration::from_secs(60);
 const AHEAD_FRESH: Duration = Duration::from_secs(5 * 60);
 const HELD: usize = 256;
-const LISTERS: usize = 2;
+/// Listings ahead of the user run side by side: over the internet each takes about a third
+/// of a second however small the folder, and the folders on screen should all be ready soon.
+const LISTERS: usize = 4;
 
 pub(crate) type Rows = Arc<Vec<Arc<Row>>>;
 
@@ -70,9 +72,16 @@ pub(super) fn store(id: &'static str, rows: Vec<Arc<Row>>) {
 
 pub(crate) fn forget_listing(exact: &str) {
     LISTINGS.lock().remove(exact);
+    super::shelf::forget(exact, false);
 }
 
 pub(crate) fn forget_listings(under: &str) {
+    drop_listings(under);
+    super::shelf::forget(under, true);
+}
+
+/// Forgets what this launch holds, leaving a Drive's listings kept on disk.
+pub(super) fn drop_listings(under: &str) {
     LISTINGS.lock().retain(|id, _| !within(id, under));
 }
 

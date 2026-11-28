@@ -278,6 +278,8 @@ fn refusal(id: &str, error: &std::io::Error) -> String {
         _ => {
             let why = error.to_string();
             let why = why.split(" (os error").next().unwrap_or_default();
+            // The system's own messages come with their full stop.
+            let why = why.trim_end_matches('.');
             format!("The folder \u{201c}{name}\u{201d} can\u{2019}t be opened. {why}.")
         }
     }
@@ -374,6 +376,7 @@ impl FinderDemo {
     }
 
     pub(crate) fn go(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        self.went = Some((id, std::time::Instant::now()));
         self.visit(id, true, window, cx);
     }
 
