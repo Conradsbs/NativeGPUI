@@ -301,18 +301,25 @@ impl NativeTextField {
             window.makeFirstResponder(Some(&field));
         }
         if let Some(editor) = field.currentEditor() {
-            // `editing` counts chars; AppKit ranges count UTF-16 units.
-            let units = |chars: usize| {
-                want_text
-                    .chars()
-                    .take(chars)
-                    .map(char::len_utf16)
-                    .sum::<usize>()
-            };
-            let (start, end) = (units(selected.start), units(selected.end));
-            editor.setSelectedRange(NSRange::new(start, end.saturating_sub(start)));
+            editor.setSelectedRange(utf16_selection(
+                want_text,
+                selected.clone(),
+                editor.string().length(),
+            ));
         }
     }
+}
+
+/// Converts a character range into a clamped UTF-16 `NSRange` for AppKit field editors.
+fn utf16_selection(
+    text: &str,
+    selected: std::ops::Range<usize>,
+    editor_utf16_len: usize,
+) -> NSRange {
+    let units = |chars: usize| text.chars().take(chars).map(char::len_utf16).sum::<usize>();
+    let start = units(selected.start).min(editor_utf16_len);
+    let end = units(selected.end).min(editor_utf16_len);
+    NSRange::new(start, end.saturating_sub(start))
 }
 
 hosted_element!(NativeTextField);
@@ -481,5 +488,22 @@ fn pending(field: &NSTextField) -> isize {
 fn set_pending(field: &NSTextField, count: isize) {
     if let Some(cell) = field.cell() {
         unsafe { cell.setRepresentedObject(Some(&NSNumber::new_isize(count.max(0)))) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf16_selection_clamps_to_editor_length_and_handles_surrogate_pairs() {
+        // '😀' takes 2 UTF-16 code units; "a😀b" is 4 UTF-16 code units.
+        assert_eq!(utf16_selection("a😀b", 0..2, 4), NSRange::new(0, 3));
+        assert_eq!(utf16_selection("a😀b", 1..10, 4), NSRange::new(1, 3));
+        // If AppKit's editor text is shorter than want_text, clamp to editor_utf16_len.
+        assert_eq!(utf16_selection("abcdef", 2..6, 3), NSRange::new(2, 1));
+        assert_eq!(utf16_selection("abcdef", 5..6, 3), NSRange::new(3, 0));
+        // Reversed range collapses safely to zero length.
+        assert_eq!(utf16_selection("abcdef", 4..2, 6), NSRange::new(4, 0));
     }
 }

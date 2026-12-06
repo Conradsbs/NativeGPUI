@@ -249,7 +249,11 @@ fn linked_files(paths: &[PathBuf]) -> Vec<(u64, u64, u64)> {
                 })
             })
             .collect();
-        tasks.into_iter().flat_map(|t| t.join().unwrap()).collect()
+        tasks
+            .into_iter()
+            .filter_map(|t| t.join().ok())
+            .flatten()
+            .collect()
     })
 }
 
@@ -1760,9 +1764,14 @@ impl Info {
             &NSString::from_str(&detail),
             ns_string!("Continue"),
             move || {
-                let mut cx = async_cx.clone();
-                this.update(&mut cx, |info, cx| info.make_default(&app, cx))
-                    .ok();
+                let this = this.clone();
+                let app = app.clone();
+                // Deferred: sheet dismissal can run while GPUI holds an `App` borrow.
+                async_cx
+                    .spawn(async move |cx| {
+                        this.update(cx, |info, cx| info.make_default(&app, cx)).ok();
+                    })
+                    .detach();
             },
         );
     }

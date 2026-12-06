@@ -103,7 +103,7 @@ fn hit_rows(
             .collect();
         tasks
             .into_iter()
-            .map(|t| t.join().unwrap())
+            .map(|t| t.join().ok().flatten())
             .collect::<Option<Vec<_>>>()
     })?;
     Some(parts.concat())

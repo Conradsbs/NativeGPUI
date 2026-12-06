@@ -121,10 +121,21 @@ impl Node {
             "name" => Node::Name,
             "is" => Node::Is,
             _ => at("kind:")
+                .filter(|&at| at < Category::ALL.len())
                 .map(Node::Category)
-                .or_else(|| at("test:").map(Node::Test))
+                .or_else(|| at("test:").filter(|&at| at < TESTS.len()).map(Node::Test))
                 .unwrap_or(Node::Text),
         }
+    }
+
+    fn child_at(self, index: NSInteger) -> Node {
+        let children = self.children();
+        usize::try_from(index)
+            .ok()
+            .and_then(|at| children.get(at))
+            .or_else(|| children.first())
+            .copied()
+            .unwrap_or(Node::Kind)
     }
 
     fn name(self) -> Retained<NSString> {
@@ -196,7 +207,7 @@ define_class!(
             criterion: Option<&AnyObject>,
             _: NSRuleEditorRowType,
         ) -> Retained<AnyObject> {
-            Node::of(criterion).children()[index as usize].name().into()
+            Node::of(criterion).child_at(index).name().into()
         }
 
         #[unsafe(method_id(ruleEditor:displayValueForCriterion:inRow:))]
@@ -370,5 +381,24 @@ impl FinderDemo {
             },
         );
         Some(paint.w_full().h(px(height)).into_any_element())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_parsing_and_child_lookup_never_panic_out_of_bounds() {
+        let bad_kind = NSString::from_str("kind:999");
+        let bad_test = NSString::from_str("test:999");
+        assert!(matches!(Node::of(Some(&bad_kind)), Node::Text));
+        assert!(matches!(Node::of(Some(&bad_test)), Node::Text));
+
+        assert!(matches!(Node::Root.child_at(-1), Node::Kind));
+        assert!(matches!(Node::Root.child_at(0), Node::Kind));
+        assert!(matches!(Node::Root.child_at(1), Node::Name));
+        assert!(matches!(Node::Root.child_at(99), Node::Kind));
+        assert!(matches!(Node::Text.child_at(0), Node::Kind));
     }
 }

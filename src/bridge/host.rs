@@ -245,6 +245,7 @@ struct Pooled {
     hidden: bool,
     alpha: f32,
     generation: u64,
+    keep_alive: Option<Box<dyn Fn() -> bool>>,
 }
 
 struct HostState {
@@ -476,6 +477,7 @@ impl NativeHost {
                 hidden: false,
                 alpha: 1.,
                 generation: 0,
+                keep_alive: None,
             };
             state.slots.insert(key, pooled);
             state.created.push(key);
@@ -595,13 +597,22 @@ impl NativeHost {
         }
     }
 
+    /// Keeps a hosted slot attached across frames where its element does not paint (e.g. a
+    /// popover's positioning view while the popover is shown on a virtualized or point anchor).
+    pub(crate) fn keep_while(&self, key: u64, alive: impl Fn() -> bool + 'static) {
+        if let Some(slot) = self.0.borrow_mut().slots.get_mut(&key) {
+            slot.keep_alive = Some(Box::new(alive));
+        }
+    }
+
     pub fn commit(&self) {
         let state = &mut *self.0.borrow_mut();
         let generation = state.generation;
 
         let mut retired = Vec::new();
         state.slots.retain(|key, slot| {
-            let keep = slot.generation == generation;
+            let keep = slot.generation == generation
+                || slot.keep_alive.as_ref().is_some_and(|alive| alive());
             if !keep {
                 slot.clip.removeFromSuperview();
                 retired.push(*key);

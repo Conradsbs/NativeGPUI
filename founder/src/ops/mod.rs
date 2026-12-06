@@ -187,10 +187,17 @@ impl FinderDemo {
         };
         let this = cx.entity().downgrade();
         let async_cx = cx.to_async();
+        let run = std::rc::Rc::new(run);
         let handler = RcBlock::new(move |response: NSModalResponse| {
             if response == accept {
-                let mut cx = async_cx.clone();
-                this.update(&mut cx, |this, cx| run(this, cx)).ok();
+                let this = this.clone();
+                let run = run.clone();
+                // Deferred: sheet dismissal can run while GPUI holds an `App` borrow.
+                async_cx
+                    .spawn(async move |cx| {
+                        this.update(cx, |this, cx| run(this, cx)).ok();
+                    })
+                    .detach();
             }
         });
         alert.beginSheetModalForWindow_completionHandler(window, Some(&handler));

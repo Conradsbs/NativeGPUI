@@ -198,8 +198,10 @@ impl ServerForm {
         OPEN.set(false);
         let (sheet, handle) = (ns_window(window), window.window_handle());
         cx.spawn(async move |_, cx| {
-            if let Some(parent) = sheet.as_ref().and_then(|sheet| sheet.sheetParent()) {
-                parent.endSheet(sheet.as_ref().unwrap());
+            if let Some(sheet) = sheet.as_ref() {
+                if let Some(parent) = sheet.sheetParent() {
+                    parent.endSheet(sheet);
+                }
             }
             handle
                 .update(cx, |_, window, _| window.remove_window())

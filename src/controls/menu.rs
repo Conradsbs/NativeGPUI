@@ -1162,6 +1162,21 @@ thread_local! {
     static SHOWING: Cell<bool> = const { Cell::new(false) };
 }
 
+struct ShowingGuard;
+
+impl ShowingGuard {
+    fn enter() -> Self {
+        SHOWING.set(true);
+        Self
+    }
+}
+
+impl Drop for ShowingGuard {
+    fn drop(&mut self) {
+        SHOWING.set(false);
+    }
+}
+
 /// Runs AppKit's menu tracking loop until the menu closes; the caller must hold no GPUI borrow.
 /// Shown for the click that opened it, AppKit adds the Services the window offers, as Finder's does.
 fn show_menu(
@@ -1170,6 +1185,7 @@ fn show_menu(
     click: Option<&NSEvent>,
     entries: &[MenuEntry],
 ) -> Option<usize> {
+    let window = anchor.window()?;
     let mtm = anchor.mtm();
     let menu = NSMenu::new(mtm);
     menu.setAutoenablesItems(false);
@@ -1180,6 +1196,7 @@ fn show_menu(
         entries,
         Some((sink.as_ref(), sel!(ngMenuPick:))),
     );
+    let click = click.filter(|event| event.window(mtm).is_some_and(|w| w == window));
     match click {
         Some(click) => NSMenu::popUpContextMenu_withEvent_forView(&menu, click, anchor),
         None => {
@@ -1356,12 +1373,14 @@ impl Element for NativeContextMenu {
                 let anchor = anchor.clone();
                 let handler = handler.clone();
                 let closed = closed.clone();
-                SHOWING.set(true);
+                let guard = ShowingGuard::enter();
                 // Deferred: entering the tracking loop under GPUI's `App` borrow panics next frame.
                 async_cx
                     .spawn(async move |cx| {
-                        let picked = show_menu(&anchor, location, click.as_deref(), &entries);
-                        SHOWING.set(false);
+                        let picked = {
+                            let _guard = guard;
+                            show_menu(&anchor, location, click.as_deref(), &entries)
+                        };
                         if let Some(closed) = closed {
                             let _ = cx.update(|window, app| closed(window, app));
                         }
@@ -1499,5 +1518,21 @@ mod tests {
         ] {
             assert_eq!(entry, MenuEntry::separator());
         }
+    }
+
+    #[test]
+    fn showing_guard_resets_flag_on_drop_and_panic() {
+        let guard = ShowingGuard::enter();
+        assert!(SHOWING.get());
+        drop(guard);
+        assert!(!SHOWING.get());
+
+        let caught = std::panic::catch_unwind(|| {
+            let _guard = ShowingGuard::enter();
+            assert!(SHOWING.get());
+            panic!("simulated menu tracking failure");
+        });
+        assert!(caught.is_err());
+        assert!(!SHOWING.get());
     }
 }

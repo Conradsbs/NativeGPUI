@@ -20,7 +20,7 @@ use objc2_foundation::{
     NSRectEdge, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer, NSURL,
 };
 
-use crate::bridge::appkit::{Container, gpui_window};
+use crate::bridge::appkit::{Container, gpui_view, gpui_window};
 use crate::bridge::host::{Layer, NativeHost, Target, defer};
 use crate::bridge::root::wrapper_element;
 use crate::chrome::window_chrome::{chrome_host, native_rect};
@@ -52,8 +52,15 @@ impl SurfaceAnchor {
         self.0.bounds.get()
     }
 
-    fn tracker(&self) -> Option<Retained<Container>> {
-        self.0.tracker.borrow().clone()
+    fn tracker_in(&self, target: &NSWindow) -> Option<Retained<Container>> {
+        let mut tracker = self.0.tracker.borrow_mut();
+        if let Some(view) = tracker.as_ref() {
+            if view.window().is_some_and(|w| &*w == target) {
+                return Some(view.clone());
+            }
+            *tracker = None;
+        }
+        None
     }
 
     fn key(&self) -> u64 {
@@ -276,16 +283,16 @@ pub fn present_popover(
     let (Some(bounds), Some(mask)) = (anchor.bounds(), anchor.0.mask.get()) else {
         return None;
     };
-    let positioning = anchor.tracker().unwrap_or_else(|| {
-        NativeHost::get(window, cx).place_between_frames(
-            anchor.key(),
-            Layer::Above,
-            None,
-            bounds,
-            mask,
-            new_tracker,
-        )
+    let Some(target_window) = gpui_view(window).window() else {
+        return None;
+    };
+    let host = NativeHost::get(window, cx);
+    let positioning = anchor.tracker_in(&target_window).unwrap_or_else(|| {
+        host.place_between_frames(anchor.key(), Layer::Above, None, bounds, mask, new_tracker)
     });
+    if positioning.window().is_none() {
+        return None;
+    }
     let mtm = MainThreadMarker::new().expect("gpui runs its windows on the main thread");
     let actions = SurfaceActions::new(window, cx);
     let content_size = NSSize::new(spec.size.width.to_f64(), spec.size.height.to_f64());
@@ -305,6 +312,10 @@ pub fn present_popover(
         &positioning,
         spec.edge.rect_edge(),
     );
+    let weak = Weak::from_retained(&popover);
+    host.keep_while(anchor.key(), move || {
+        weak.load().is_some_and(|popover| popover.isShown())
+    });
     anchor.0.tracker.replace(Some(positioning));
     anchor
         .0
@@ -354,6 +365,14 @@ impl NativePopover {
         self.popover
             .contentViewController()
             .and_then(|controller| controller.view().window())
+    }
+}
+
+impl Drop for NativePopover {
+    fn drop(&mut self) {
+        if self._delegate.is_some() {
+            self.popover.setDelegate(None);
+        }
     }
 }
 
@@ -523,17 +542,27 @@ define_class!(
             self.emit(SharePickerEvent::Closed {
                 chose: service.map(|service| service.title().to_string()),
             });
-            OPEN_PICKERS.with_borrow_mut(|open| {
-                open.retain(|live| {
-                    if std::ptr::eq(&*live.delegate, self) {
+            let removed: Vec<LivePicker> = OPEN_PICKERS.with_borrow_mut(|open| {
+                let mut retired = Vec::new();
+                let mut i = 0;
+                while i < open.len() {
+                    if std::ptr::eq(&*open[i].delegate, self) {
+                        let live = open.swap_remove(i);
                         if let Some(timer) = &live.watchdog {
                             timer.invalidate();
                         }
-                        return false;
+                        live._picker.setDelegate(None);
+                        retired.push(live);
+                    } else {
+                        i += 1;
                     }
-                    true
-                });
+                }
+                retired
             });
+            if !removed.is_empty() {
+                // Defer drop past AppKit's delegate call so `self` stays live until return.
+                self.ivars().cx.spawn(async move |_| drop(removed)).detach();
+            }
         }
     }
 );
@@ -563,6 +592,9 @@ pub fn present_share_picker(
     window
         .to_async(cx)
         .spawn(async move |cx| {
+            if host.window().is_none() {
+                return;
+            }
             let mtm =
                 MainThreadMarker::new().expect("gpui's foreground executor is the main thread");
             let array = share_array(&items);

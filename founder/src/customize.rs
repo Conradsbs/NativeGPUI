@@ -280,7 +280,11 @@ impl FinderDemo {
                 customizer.held.clear();
                 crate::tags::retag(
                     vec![folder],
-                    |paths| _ = finder_fs::tags::set(&paths[0], &[]),
+                    |paths| {
+                        if let Some(path) = paths.first() {
+                            _ = finder_fs::tags::set(path, &[]);
+                        }
+                    },
                     cx,
                 );
             }

@@ -497,7 +497,15 @@ fn list(
     };
     // A date or size sort's pick from the index waits on fseventsd, so its disk pass starts first.
     let early = (!by_name(order)).then(|| std::thread::spawn(read.clone()));
-    let batches = move || early.map_or_else(read, |early| early.join().unwrap());
+    let batches = move || {
+        early.map_or_else(read, |early| {
+            early.join().unwrap_or_else(|_| {
+                Err(Trouble::Refused(io::Error::other(
+                    "directory reader thread panicked",
+                )))
+            })
+        })
+    };
     let shown = |rows: Vec<Arc<Row>>, hidden: bool| {
         let lines = listing::lines_of(&rows, hidden);
         (rows, (hidden, lines))
