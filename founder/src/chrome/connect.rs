@@ -294,16 +294,24 @@ impl Connect {
         let async_cx = cx.to_async();
         let handler = block2::RcBlock::new(move |response: NSModalResponse| {
             if response == NSAlertFirstButtonReturn {
-                this.update(&mut async_cx.clone(), |connect, cx| clear(connect, cx))
-                    .ok();
+                let this = this.clone();
+                // Deferred: sheet dismissal can run while GPUI holds an `App` borrow.
+                async_cx
+                    .spawn(async move |cx| {
+                        this.update(cx, |connect, cx| clear(connect, cx)).ok();
+                    })
+                    .detach();
             }
         });
         alert.beginSheetModalForWindow_completionHandler(&ns, Some(&handler));
     }
 
     fn act(&mut self, at: usize, pick: usize, window: &Window, cx: &mut Context<Self>) {
+        let Some(saved) = self.saved.get(at) else {
+            return;
+        };
         self.picked = Some(at);
-        self.address = self.saved[at].address();
+        self.address = saved.address();
         match pick {
             0 => self.connect(cx),
             1 => self.edit(Some(at), window, cx),

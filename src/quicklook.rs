@@ -327,21 +327,29 @@ fn run(panel: &QLPreviewPanel, job: Job) {
                 }
             }
             Job::Open | Job::Reload => {
-                if job == Job::Open || panel.isVisible() {
-                    let current = STATE.with_borrow(|state| state.current);
-                    attach(panel);
-                    unsafe {
-                        panel.reloadData();
-                        panel.setCurrentPreviewItemIndex(current as NSInteger);
+                let (count, current) =
+                    STATE.with_borrow(|state| (state.items.len(), state.current));
+                if count == 0 {
+                    if panel.isVisible() {
+                        panel.close();
                     }
-                }
-                if job == Job::Open {
-                    unsafe { panel.updateController() };
-                    // Only a panel that went full screen from off screen closes when it leaves it.
-                    if STATE.with_borrow(|state| state.full_screen) {
-                        unsafe { panel.enterFullScreenMode_withOptions(None, None) };
-                    } else {
-                        panel.makeKeyAndOrderFront(None);
+                } else {
+                    let current = current.min(count - 1);
+                    if job == Job::Open || panel.isVisible() {
+                        attach(panel);
+                        unsafe {
+                            panel.reloadData();
+                            panel.setCurrentPreviewItemIndex(current as NSInteger);
+                        }
+                    }
+                    if job == Job::Open {
+                        unsafe { panel.updateController() };
+                        // Only a panel that went full screen from off screen closes when it leaves it.
+                        if STATE.with_borrow(|state| state.full_screen) {
+                            unsafe { panel.enterFullScreenMode_withOptions(None, None) };
+                        } else {
+                            panel.makeKeyAndOrderFront(None);
+                        }
                     }
                 }
             }

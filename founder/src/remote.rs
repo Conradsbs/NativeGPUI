@@ -108,9 +108,10 @@ pub(crate) fn is_prefix(text: &str) -> bool {
 }
 
 fn split(id: &str) -> (&str, &str) {
-    let at = id[SCHEME.len().min(id.len())..]
-        .find('/')
-        .map_or(id.len(), |at| SCHEME.len() + at);
+    let Some(rest) = id.strip_prefix(SCHEME) else {
+        return (id, "");
+    };
+    let at = rest.find('/').map_or(id.len(), |at| SCHEME.len() + at);
     id.split_at(at)
 }
 
@@ -774,4 +775,24 @@ fn ask(message: &str, detail: &str, accessory: Option<(&NSView, &NSView)>) -> bo
         alert.window().setInitialFirstResponder(Some(focus));
     }
     alert.runModal() == NSAlertFirstButtonReturn
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split;
+
+    #[test]
+    fn split_handles_short_non_ascii_and_remote_ids() {
+        assert_eq!(split(""), ("", ""));
+        assert_eq!(split("sftp"), ("sftp", ""));
+        assert_eq!(split("🎉"), ("🎉", ""));
+        assert_eq!(split("éééé"), ("éééé", ""));
+        assert_eq!(split("/Users/test/🎉"), ("/Users/test/🎉", ""));
+        assert_eq!(split("sftp://host"), ("sftp://host", ""));
+        assert_eq!(split("sftp://host/"), ("sftp://host", "/"));
+        assert_eq!(
+            split("sftp://user@host/dir/🎉.txt"),
+            ("sftp://user@host", "/dir/🎉.txt")
+        );
+    }
 }

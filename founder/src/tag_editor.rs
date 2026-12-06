@@ -2,7 +2,7 @@ use std::cell::OnceCell;
 use std::path::PathBuf;
 
 use finder_fs::tags::Tag;
-use gpui::{Context, Window, px, size};
+use gpui::{Context, Window, point, px, size};
 use native_gpui::surfaces::SurfaceEdge;
 use native_gpui::tokens::Appearance;
 use native_gpui::{NativePopover, PopoverBehavior, PopoverOptions, present_popover};
@@ -122,7 +122,12 @@ impl Token {
             return false;
         };
         let range = text.selectedRange();
-        (range.location..range.location + range.length).any(|index| {
+        let len = storage.length();
+        if range.location >= len || range.length == 0 {
+            return false;
+        }
+        let end = range.location.saturating_add(range.length).min(len);
+        (range.location..end).any(|index| {
             token_at(&storage, index, None).is_some_and(|token| std::ptr::eq(&*token, self))
         })
     }
@@ -174,6 +179,9 @@ fn token_at(
     at: usize,
     run: Option<&mut NSRange>,
 ) -> Option<Retained<Token>> {
+    if at >= text.length() {
+        return None;
+    }
     let run = run.map_or(std::ptr::null_mut(), std::ptr::from_mut);
     let found =
         unsafe { text.attribute_atIndex_effectiveRange(NSAttachmentAttributeName, at, run) }?;
@@ -248,16 +256,34 @@ fn read(field: &NSTextField) -> (Vec<Tag>, Vec<String>) {
         Some(storage) => Retained::into_super(Retained::into_super(storage)),
         None => field.attributedStringValue(),
     };
+    read_attributed(&text)
+}
+
+fn read_attributed(text: &NSAttributedString) -> (Vec<Tag>, Vec<String>) {
     let string = text.string();
+    let total = string.length().min(text.length());
     let (mut tokens, mut typed) = (Vec::new(), Vec::new());
     let mut at = 0;
-    while at < string.length() {
+    while at < total {
         let mut run = NSRange::new(at, 1);
-        match token_at(&text, at, Some(&mut run)) {
+        match token_at(text, at, Some(&mut run)) {
             Some(token) => tokens.push(token.tag()),
-            None => typed.push(string.substringWithRange(run).to_string()),
+            None => {
+                let start = run.location.min(total);
+                let end = start.saturating_add(run.length).min(total);
+                if end > start {
+                    typed.push(
+                        string
+                            .substringWithRange(NSRange::new(start, end - start))
+                            .to_string(),
+                    );
+                }
+            }
         }
-        at = run.location + run.length.max(1);
+        at = run
+            .location
+            .saturating_add(run.length.max(1))
+            .max(at.saturating_add(1));
     }
     (tokens, typed)
 }
@@ -348,8 +374,12 @@ fn tag_named(listed: &[Tag], name: &str) -> Tag {
 
 impl FinderDemo {
     pub(crate) fn edit_tags(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tag_editor.is_some() {
-            return self.close_tag_editor(cx);
+        if let Some(editor) = &self.tag_editor {
+            let shown = editor.popover.is_shown();
+            self.close_tag_editor(cx);
+            if shown {
+                return;
+            }
         }
         let paths = self.paths();
         let Some(first) = paths.first() else {
@@ -375,9 +405,11 @@ impl FinderDemo {
             behavior: PopoverBehavior::Transient,
             animates: true,
         };
+        let middle = window.viewport_size();
+        let anchor = self.icon_anchor_or(point(middle.width / 2., middle.height / 2.));
         let demo = cx.entity().downgrade();
         let mut built = None;
-        let popover = present_popover(window, cx, &self.ql_icon, spec, |mtm, actions| {
+        let popover = present_popover(window, cx, &anchor, spec, |mtm, actions| {
             let view = NSView::initWithFrame(NSView::alloc(mtm), rect(0., 0., WIDTH, HEIGHT));
             let label = NSTextField::labelWithString(&NSString::from_str(&title), mtm);
             label.setFrame(rect(12., 146., WIDTH - 24., 14.));
@@ -450,9 +482,15 @@ impl FinderDemo {
         }
         let popover = popover.on_close(window, cx, move |_, app| {
             demo.update(app, |this, cx| {
-                this.commit_tags(cx);
-                this.tag_editor = None;
-                cx.notify();
+                if this
+                    .tag_editor
+                    .as_ref()
+                    .is_some_and(|editor| !editor.popover.is_shown())
+                {
+                    this.commit_tags(cx);
+                    this.tag_editor = None;
+                    cx.notify();
+                }
             })
             .ok();
         });
@@ -495,5 +533,26 @@ impl FinderDemo {
             move |paths| _ = finder_fs::tags::apply(paths, &add, &remove),
             cx,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_at_and_read_attributed_handle_empty_oob_and_surrogate_pairs() {
+        let empty = NSAttributedString::from_nsstring(&NSString::from_str(""));
+        assert!(token_at(&empty, 0, None).is_none());
+        assert!(token_at(&empty, 99, None).is_none());
+        let (tokens, typed) = read_attributed(&empty);
+        assert!(tokens.is_empty());
+        assert!(typed.is_empty());
+
+        let emoji = NSAttributedString::from_nsstring(&NSString::from_str("work, 🎉🚀, home"));
+        assert!(token_at(&emoji, emoji.length(), None).is_none());
+        let (tokens, typed) = read_attributed(&emoji);
+        assert!(tokens.is_empty());
+        assert_eq!(typed, vec!["work, 🎉🚀, home"]);
     }
 }

@@ -345,8 +345,8 @@ impl FinderDemo {
 
     pub(crate) fn icon_anchor_or(&self, fallback: Point<Pixels>) -> SurfaceAnchor {
         match self.ql_icon.bounds() {
-            Some(_) => self.ql_icon.clone(),
-            None => SurfaceAnchor::at(Bounds::new(fallback, size(px(1.), px(1.)))),
+            Some(bounds) if anchor_in_viewport(bounds, self.viewport) => self.ql_icon.clone(),
+            _ => SurfaceAnchor::at(Bounds::new(fallback, size(px(1.), px(1.)))),
         }
     }
 
@@ -570,9 +570,16 @@ fn open_target_window(here: &'static str, cx: &mut App) -> WindowHandle<FinderDe
     window
 }
 
+fn anchor_in_viewport(bounds: Bounds<Pixels>, viewport: gpui::Size<Pixels>) -> bool {
+    !bounds
+        .intersect(&Bounds::new(point(px(0.), px(0.)), viewport))
+        .is_empty()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::volume_trash;
+    use super::{anchor_in_viewport, volume_trash};
+    use gpui::{Bounds, point, px, size};
     use std::path::Path;
 
     #[test]
@@ -581,5 +588,22 @@ mod tests {
             volume_trash(Path::new("/Volumes/Disk"), 501),
             Path::new("/Volumes/Disk/.Trashes/501")
         );
+    }
+
+    #[test]
+    fn anchor_in_viewport_rejects_scrolled_off_screen_rects() {
+        let viewport = size(px(900.), px(600.));
+        assert!(anchor_in_viewport(
+            Bounds::new(point(px(100.), px(120.)), size(px(20.), px(20.))),
+            viewport
+        ));
+        assert!(!anchor_in_viewport(
+            Bounds::new(point(px(100.), px(-40.)), size(px(20.), px(20.))),
+            viewport
+        ));
+        assert!(!anchor_in_viewport(
+            Bounds::new(point(px(100.), px(650.)), size(px(20.), px(20.))),
+            viewport
+        ));
     }
 }

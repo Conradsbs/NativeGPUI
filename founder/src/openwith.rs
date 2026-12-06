@@ -356,13 +356,20 @@ pub(crate) fn choose_app(files: Vec<PathBuf>, always: bool, cx: &mut Context<Fin
         let (view, keep) = accessory(mtm, &filter, always);
         panel.setAccessoryView(Some(&view));
         panel.setAccessoryViewDisclosed(true);
-        if panel.runModal() != NSModalResponseOK {
-            return;
-        }
-        let Some(app) = panel.URLs().firstObject().as_deref().and_then(path_of) else {
+        let response = panel.runModal();
+        let picked = (response == NSModalResponseOK)
+            .then(|| panel.URLs().firstObject().as_deref().and_then(path_of))
+            .flatten();
+        let save_default = keep.state() == NSControlStateValueOn;
+        // Detach weak delegate and accessory before `filter` drops; AppKit can retain `panel`
+        // past `runModal` and message a dangling delegate/target.
+        unsafe { panel.setDelegate(None) };
+        panel.setAccessoryView(None);
+        drop(filter);
+        let Some(app) = picked else {
             return;
         };
-        if keep.state() == NSControlStateValueOn {
+        if save_default {
             set_default(&files, &app);
         }
         open_with(&files, &app);

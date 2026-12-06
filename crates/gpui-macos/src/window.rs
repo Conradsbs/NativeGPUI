@@ -3080,13 +3080,15 @@ extern "C" fn handle_view_event(this: &Object, _: Sel, native_event: id) {
         if let Some(mut callback) = lock.event_callback.take() {
             drop(lock);
             callback(event);
-            window_state.lock().event_callback = Some(callback);
+            let mut lock = window_state.lock();
+            lock.event_callback = Some(callback);
             // Draw the frame this event dirtied now, inside the event, so the refresh it lands
             // in follows the event's time and not whether it beat the display link's tick. A
             // trackpad reports at 125 Hz against a 120 Hz display; a frame drawn only at the
             // tick shows stall-and-double-step pairs whenever the two cross.
-            let mut lock = window_state.lock();
-            if lock.last_input_frame.elapsed() >= Duration::from_millis(3) {
+            if !lock.closed.load(Ordering::Acquire)
+                && lock.last_input_frame.elapsed() >= Duration::from_millis(3)
+            {
                 lock.last_input_frame = Instant::now();
                 drop(lock);
                 frame(this as *const Object as *mut c_void);
@@ -3523,6 +3525,9 @@ fn frame(view: *mut c_void) -> bool {
     let view = view as id;
     let window_state = unsafe { get_window_state(&*view) };
     let mut lock = window_state.lock();
+    if lock.closed.load(Ordering::Acquire) {
+        return false;
+    }
     let Some(mut callback) = lock.request_frame_callback.take() else {
         return true;
     };

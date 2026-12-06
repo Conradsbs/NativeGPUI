@@ -766,72 +766,99 @@ impl NativeSidebar {
     /// Opens the trailing inspector at `thickness` or collapses it; the first call never animates.
     pub fn set_inspector(&self, thickness: Option<Pixels>, min: Pixels, max: Pixels) {
         let mtm = self.0.views.split.mtm();
-        let mut slot = self.0.views.inspector.borrow_mut();
         let animate = self.0.views.inspector_asked.replace(true)
             && self
                 .window_frame_window()
                 .is_some_and(|window| window.isVisible());
-        let created = slot.is_none();
-        let inspector = match (thickness, slot.as_ref()) {
-            (None, None) => return,
-            (_, Some(inspector)) => inspector,
-            (Some(thickness), None) => {
-                let controller = NSViewController::init(NSViewController::alloc(mtm));
-                // An item starts at its view's width; AppKit has no thickness to set.
-                let view = NSView::initWithFrame(
-                    NSView::alloc(mtm),
-                    NSRect::new(NSPoint::ZERO, NSSize::new(thickness.to_f64(), 0.)),
-                );
-                let footer =
-                    NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), NSRect::ZERO);
-                footer.setMaterial(RawMaterial::ContentBackground.appkit());
-                footer.setBlendingMode(NSVisualEffectBlendingMode::WithinWindow);
-                footer.setAutoresizingMask(
-                    NSAutoresizingMaskOptions::ViewWidthSizable
-                        | NSAutoresizingMaskOptions::ViewMaxYMargin,
-                );
-                footer.setHidden(true);
-                view.addSubview(&footer);
-                controller.setView(&view);
-                let item = NSSplitViewItem::inspectorWithViewController(&controller);
-                item.setCanCollapse(true);
-                item.setCollapsed(animate);
-                item.setHoldingPriority(self.0.views.content_item.holdingPriority() + 1.);
-                item.setMinimumThickness(min.to_f64());
-                item.setMaximumThickness(max.to_f64());
-                self.0.views.split.addSplitViewItem(&item);
-                let resized = Rc::new(Cell::new(None));
-                let sliding = Rc::new(Cell::new(false));
-                let shut = Rc::new(Cell::new(false));
-                let observer =
-                    observe_inspector(&self.0.views.split, &item, &view, &resized, &sliding, &shut);
-                slot.insert(Inspector {
-                    item,
-                    controller,
-                    footer,
-                    resized,
-                    sliding,
-                    shut,
-                    observer,
-                })
-            }
-        };
         let collapse = thickness.is_none();
-        inspector.shut.set(collapse);
-        let settled = inspector.item.isCollapsed() == collapse;
+
+        let (created, item, controller, sliding) = {
+            let mut slot = self.0.views.inspector.borrow_mut();
+            let created = slot.is_none();
+            let (item, controller, sliding, shut) = match (thickness, slot.as_ref()) {
+                (None, None) => return,
+                (_, Some(inspector)) => (
+                    inspector.item.clone(),
+                    inspector.controller.clone(),
+                    inspector.sliding.clone(),
+                    inspector.shut.clone(),
+                ),
+                (Some(thickness), None) => {
+                    let controller = NSViewController::init(NSViewController::alloc(mtm));
+                    // An item starts at its view's width; AppKit has no thickness to set.
+                    let view = NSView::initWithFrame(
+                        NSView::alloc(mtm),
+                        NSRect::new(NSPoint::ZERO, NSSize::new(thickness.to_f64(), 0.)),
+                    );
+                    let footer = NSVisualEffectView::initWithFrame(
+                        NSVisualEffectView::alloc(mtm),
+                        NSRect::ZERO,
+                    );
+                    footer.setMaterial(RawMaterial::ContentBackground.appkit());
+                    footer.setBlendingMode(NSVisualEffectBlendingMode::WithinWindow);
+                    footer.setAutoresizingMask(
+                        NSAutoresizingMaskOptions::ViewWidthSizable
+                            | NSAutoresizingMaskOptions::ViewMaxYMargin,
+                    );
+                    footer.setHidden(true);
+                    view.addSubview(&footer);
+                    controller.setView(&view);
+                    let item = NSSplitViewItem::inspectorWithViewController(&controller);
+                    item.setCanCollapse(true);
+                    item.setCollapsed(animate);
+                    item.setHoldingPriority(self.0.views.content_item.holdingPriority() + 1.);
+                    item.setMinimumThickness(min.to_f64());
+                    item.setMaximumThickness(max.to_f64());
+                    let resized = Rc::new(Cell::new(None));
+                    let sliding = Rc::new(Cell::new(false));
+                    let shut = Rc::new(Cell::new(false));
+                    let observer = observe_inspector(
+                        &self.0.views.split,
+                        &item,
+                        &view,
+                        &resized,
+                        &sliding,
+                        &shut,
+                    );
+                    let inserted = slot.insert(Inspector {
+                        item,
+                        controller,
+                        footer,
+                        resized,
+                        sliding,
+                        shut,
+                        observer,
+                    });
+                    (
+                        inserted.item.clone(),
+                        inserted.controller.clone(),
+                        inserted.sliding.clone(),
+                        inserted.shut.clone(),
+                    )
+                }
+            };
+            shut.set(collapse);
+            (created, item, controller, sliding)
+        };
+        if created {
+            sliding.set(true);
+            self.0.views.split.addSplitViewItem(&item);
+            sliding.set(false);
+        }
+        let settled = item.isCollapsed() == collapse;
         if settled && !created {
             return;
         }
         if !settled {
             if let Some(thickness) = thickness.filter(|_| !created) {
                 // A collapsed item opens at its view's width, the width it had when it collapsed.
-                let view = inspector.controller.view();
+                let view = controller.view();
                 view.setFrameSize(NSSize::new(thickness.to_f64(), view.frame().size.height));
             }
             if animate {
-                inspector.sliding.set(true);
-                let item = inspector.item.clone();
-                let sliding = inspector.sliding.clone();
+                sliding.set(true);
+                let item = item.clone();
+                let sliding = sliding.clone();
                 objc2_app_kit::NSAnimationContext::runAnimationGroup_completionHandler(
                     &StackBlock::new(move |_| {
                         let animator: Retained<NSSplitViewItem> =
@@ -841,7 +868,7 @@ impl NativeSidebar {
                     Some(&StackBlock::new(move || sliding.set(false)).copy()),
                 );
             } else {
-                inspector.item.setCollapsed(collapse);
+                item.setCollapsed(collapse);
             }
         }
         self.0.relayout();
@@ -849,20 +876,26 @@ impl NativeSidebar {
 
     /// Sets a shown inspector's thickness, as dragging its divider there would.
     pub fn set_inspector_thickness(&self, thickness: Pixels) {
-        let slot = self.0.views.inspector.borrow();
-        let Some(inspector) = slot
-            .as_ref()
-            .filter(|inspector| !inspector.item.isCollapsed())
-        else {
-            return;
+        let sliding = {
+            let slot = self.0.views.inspector.borrow();
+            let Some(inspector) = slot
+                .as_ref()
+                .filter(|inspector| !inspector.item.isCollapsed())
+            else {
+                return;
+            };
+            inspector.sliding.clone()
         };
         let split = self.0.views.split.splitView();
         let divider = self.0.views.split.splitViewItems().count() as isize - 2;
+        if divider < 0 {
+            return;
+        }
         let position = split.bounds().size.width - split.dividerThickness() - thickness.to_f64();
-        inspector.sliding.set(true);
+        sliding.set(true);
         split.setPosition_ofDividerAtIndex(position, divider);
         self.0.views.split.view().layoutSubtreeIfNeeded();
-        inspector.sliding.set(false);
+        sliding.set(false);
         self.0.align();
     }
 
